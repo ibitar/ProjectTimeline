@@ -1,0 +1,7 @@
+@echo off
+cd /d "C:\Users\i.bitar\OneDrive - EGIS Group\Documents\Professionnel\PYTHON_PRO\ProjectTimeline"
+
+call "C:\Users\i.bitar\AppData\Local\anaconda3\Scripts\activate.bat" base
+
+python -m streamlit run app.py
+pause

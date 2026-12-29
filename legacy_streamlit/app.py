@@ -2,12 +2,16 @@
 # Streamlit Gantt Planner — Ibrahim's options
 # Run: streamlit run app.py
 
-import io
 import math
-import zlib
-import hashlib
-import unicodedata
+import sys
+from pathlib import Path
 from html import escape
+from datetime import datetime, date, timedelta
+
+_ROOT_DIR = str(Path(__file__).resolve().parents[1])
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
 import pandas as pd
 import numpy as np
 import streamlit as st
@@ -16,862 +20,96 @@ import matplotlib.dates as mdates
 import matplotlib.transforms as transforms
 import matplotlib.colors as mcolors
 from matplotlib.lines import Line2D
-from matplotlib.markers import MarkerStyle
-from datetime import datetime, date, timedelta, timezone
-from itertools import zip_longest
+
+from core.dates import (
+    _ensure_busdaycalendar,
+    _first_date_or_none,
+    _last_date_or_none,
+    _parse_date_or,
+    _safe_date_formatter,
+    _safe_format_duration,
+    _safe_strftime,
+    business_days_between,
+    days_between,
+    leave_zones_to_holidays,
+    to_date,
+    weeks_between,
+)
+from core.io import (
+    _read_table,
+    build_excel_bytes,
+    demo_dataframe,
+    parse_activities_file,
+    parse_combined_file,
+    parse_holidays_file,
+    parse_inputs_file,
+    parse_milestones_file,
+)
+from core.planning import (
+    _apply_planning_filters,
+    _compute_kpi_metrics,
+    _stable_color_index,
+)
+from core.validation import (
+    _build_df_all_from_editors,
+    _file_signature,
+    _find_column,
+    _norm,
+    _normalize_column_name,
+    _normalize_group_colors_dataframe,
+    _normalize_holidays_dataframe,
+    _normalize_inputs_dataframe,
+    _normalize_leave_zones_dataframe,
+    _normalize_planning_dataframe,
+    _safe_int_series,
+    _validate_editors,
+    default_editor_dataframes,
+    editor_dataframes_from_df,
+    normalize_leave_zones_df,
+)
+from render.gantt import (
+    _data_width_in_pixels,
+    _fit_text_in_span,
+    _px_to_data_y,
+    _safe_marker,
+    export_figure_bytes,
+)
 
 st.set_page_config(page_title="Gantt Planner", layout="wide")
 
 
-def _normalize_column_name(name: str) -> str:
-    """Return a lowercase, accent-free version of a column/sheet name."""
-
-    if not isinstance(name, str):
-        name = "" if name is None else str(name)
-    normalized = unicodedata.normalize("NFD", name)
-    stripped = "".join(c for c in normalized if unicodedata.category(c) != "Mn")
-    return stripped.lower().strip()
-
-
-def _find_column(cols: dict, *candidates: str) -> str | None:
-    for candidate in candidates:
-        key = _normalize_column_name(candidate)
-        if key in cols:
-            return cols[key]
-    return None
-
-
-def _safe_int_series(values, default: int = 0) -> pd.Series:
-    """Safely convert a Series/iterable to integer values, filling invalid entries."""
-    return pd.to_numeric(values, errors="coerce").fillna(default).astype(int)
-
-
-def _safe_marker(marker, default: str = "v") -> str:
-    """Validate a Matplotlib marker symbol, falling back to default if invalid."""
-    cand = default if (marker is None or (isinstance(marker, float) and math.isnan(marker))) else str(marker).strip()
-    if not cand:
-        return default
-    try:
-        MarkerStyle(cand)
-        return cand
-    except ValueError:
-        return default
-
-
-def _safe_strftime(dt_obj, fmt: str, fallback: str = "%d/%m") -> str:
-    """Format a date/datetime safely without crashing on bad user strftime patterns."""
-    try:
-        return dt_obj.strftime(fmt)
-    except Exception:
-        return dt_obj.strftime(fallback)
-
-
-def _safe_date_formatter(fmt: str, fallback: str = "%d %b %Y") -> mdates.DateFormatter:
-    """Return a Matplotlib DateFormatter, falling back if user format is invalid."""
-    try:
-        date(2025, 1, 15).strftime(fmt)
-        return mdates.DateFormatter(fmt)
-    except Exception:
-        return mdates.DateFormatter(fallback)
-
-
-def _safe_format_duration(dur_fmt: str, dur_unit: str, duration_days: int, duration_weeks: float) -> str:
-    """Format task duration safely without crashing on invalid format strings."""
-    try:
-        if dur_unit == "Jours":
-            return dur_fmt.format(d=duration_days, w=duration_weeks)
-        return dur_fmt.format(w=duration_weeks, d=duration_days)
-    except Exception:
-        return f"{duration_days} j" if dur_unit == "Jours" else f"{duration_weeks:.1f} sem"
-
-
-def _file_signature(uploaded_file) -> str:
-    """Build a content-based signature (name + sha256) for an uploaded file."""
-    if uploaded_file is None:
-        return ""
-    name = getattr(uploaded_file, "name", "")
-    try:
-        raw = uploaded_file.getvalue()
-        digest = hashlib.sha256(raw).hexdigest()[:16]
-        return f"{name}:{digest}"
-    except Exception:
-        return name
-
-
-def _stable_color_index(identifier, fallback_label, palette_len: int) -> int:
-    """Return a deterministic palette index independent of sort order."""
-    if palette_len <= 0:
-        return 0
-    key = "" if (identifier is None or pd.isna(identifier)) else str(identifier).strip()
-    if not key:
-        key = "" if (fallback_label is None or pd.isna(fallback_label)) else str(fallback_label).strip()
-    return zlib.crc32(key.encode("utf-8")) % palette_len
-
-
-def _compute_kpi_metrics(
-    df_tasks: pd.DataFrame,
-    df_ms: pd.DataFrame,
-    leave_zones: list[dict],
-    inclusive_duration: bool,
-    busdaycal=None,
-) -> dict:
-    """Compute compact KPI summary metrics for the displayed planning."""
-    n_tasks = len(df_tasks)
-    n_ms = len(df_ms)
-    n_leaves = len(leave_zones)
-
-    date_starts = []
-    date_ends = []
-    if not df_tasks.empty:
-        date_starts.extend(d for d in df_tasks["start"].tolist() if d is not None and not pd.isna(d))
-        date_ends.extend(d for d in df_tasks["end"].tolist() if d is not None and not pd.isna(d))
-    if not df_ms.empty:
-        date_starts.extend(d for d in df_ms["start"].tolist() if d is not None and not pd.isna(d))
-        date_ends.extend(d for d in df_ms["end"].tolist() if d is not None and not pd.isna(d))
-
-    if date_starts and date_ends:
-        p_min = min(date_starts)
-        p_max = max(date_ends)
-        total_workdays = business_days_between(
-            p_min, p_max, inclusive=inclusive_duration, busdaycal=busdaycal
-        )
-        if p_min.year == p_max.year:
-            period_label = f"Période ({p_min.year})"
-            period_str = f"{p_min.strftime('%d/%m')} → {p_max.strftime('%d/%m')}"
-        else:
-            period_label = "Période"
-            period_str = f"{p_min.strftime('%d/%m/%y')} → {p_max.strftime('%d/%m/%y')}"
-    else:
-        total_workdays = 0
-        period_label = "Période"
-        period_str = "—"
-
-    weighted_progress = 0.0
-    if not df_tasks.empty and "progress" in df_tasks.columns:
-        prog = pd.to_numeric(df_tasks["progress"], errors="coerce").fillna(0.0).clip(0.0, 100.0)
-        weights = (
-            pd.to_numeric(df_tasks["duration_workdays"], errors="coerce").fillna(0.0).clip(lower=0.0)
-            if "duration_workdays" in df_tasks.columns
-            else pd.Series(1.0, index=df_tasks.index)
-        )
-        w_sum = float(weights.sum())
-        weighted_progress = float((prog * weights).sum() / w_sum) if w_sum > 0 else float(prog.mean())
-
-    return {
-        "n_tasks": n_tasks,
-        "n_ms": n_ms,
-        "n_leaves": n_leaves,
-        "period_label": period_label,
-        "period_str": period_str,
-        "total_workdays": total_workdays,
-        "weighted_progress": weighted_progress,
-    }
-
-# ============================== Helpers ==============================
-
-def days_between(d0, d1, inclusive=True):
-    """Return duration in days between two python dates."""
-    delta = (d1 - d0).days
-    return delta + 1 if inclusive else delta
-
-def weeks_between(d0, d1, inclusive=True):
-    d = days_between(d0, d1, inclusive=inclusive)
-    return d / 7.0
-
-def _ensure_busdaycalendar(busdaycal):
-    """Return a numpy.busdaycalendar from a variety of inputs or None."""
-
-    if busdaycal is None:
-        return None
-
-    if isinstance(busdaycal, np.busdaycalendar):
-        return busdaycal
-
-    # Accept raw holiday collections (NumPy arrays, Pandas objects, Python iterables).
-    holidays_source = None
-
-    if isinstance(busdaycal, dict):
-        holidays_source = busdaycal.get("holidays")
-    else:
-        holidays_source = busdaycal
-
-    try:
-        holidays = pd.to_datetime(holidays_source, errors="coerce")
-    except Exception:
-        return None
-
-    if hasattr(holidays, "dropna"):
-        holidays = holidays.dropna()
-    else:
-        holidays = pd.Series(holidays).dropna()
-
-    if len(holidays) == 0:
-        return None
-
-    try:
-        holidays_np = holidays.to_numpy(dtype="datetime64[D]")
-    except AttributeError:
-        holidays_np = np.array(holidays, dtype="datetime64[D]")
-
-    if holidays_np.size == 0:
-        return None
-
-    try:
-        return np.busdaycalendar(holidays=holidays_np)
-    except Exception:
-        return None
-
-
-def business_days_between(d0, d1, inclusive=True, busdaycal=None):
-    """Return number of working days between two dates, excluding weekends/holidays."""
-    start = to_date(d0)
-    end = to_date(d1)
-    if start is None or end is None or pd.isna(start) or pd.isna(end):
-        return 0
-
-    d0_np = np.datetime64(start, "D")
-    d1_np = np.datetime64(end, "D")
-    if d1_np < d0_np:
-        d0_np, d1_np = d1_np, d0_np
-
-    normalized_calendar = _ensure_busdaycalendar(busdaycal)
-
-    # n'appelle busday_count/is_busday avec busdaycal QUE s'il n'est pas None
-    if normalized_calendar is None:
-        bd = np.busday_count(d0_np, d1_np)
-        if inclusive and np.is_busday(d1_np):
-            bd += 1
-    else:
-        bd = np.busday_count(d0_np, d1_np, busdaycal=normalized_calendar)
-        if inclusive and np.is_busday(d1_np, busdaycal=normalized_calendar):
-            bd += 1
-
-    return int(bd)
-
-def leave_zones_to_holidays(zones):
-    """Convert configured leave zones to business-day holidays for NumPy calendars."""
-    if not zones:
-        return None
-
-    holidays = []
-    for zone in zones:
-        start = to_date(zone.get("start")) if isinstance(zone, dict) else None
-        end = to_date(zone.get("end")) if isinstance(zone, dict) else None
-        if start is None or end is None:
-            continue
-        if end < start:
-            start, end = end, start
-        rng = pd.bdate_range(start=start, end=end)
-        if not rng.empty:
-            holidays.append(rng.to_numpy(dtype="datetime64[D]"))
-
-    if not holidays:
-        return None
-
-    all_holidays = np.unique(np.concatenate(holidays))
-    return all_holidays
-
-def to_date(x):
-    if x is None or (isinstance(x, float) and math.isnan(x)):
-        return None
-    if pd.isna(x):
-        return None
-
-    if isinstance(x, pd.Timestamp):
-        try:
-            if x.tzinfo is not None:
-                x = x.tz_convert("UTC").tz_localize(None)
-        except AttributeError:
-            pass
-        return x.date()
-
-    if isinstance(x, datetime):
-        if x.tzinfo is not None:
-            x = x.astimezone(timezone.utc).replace(tzinfo=None)
-        return x.date()
-
-    if isinstance(x, date):
-        return x
-
-    try:
-        parsed = pd.to_datetime(x, errors="coerce")
-    except Exception:
-        try:
-            parsed = pd.to_datetime(str(x), errors="coerce")
-        except Exception:
-            return None
-
-    if pd.isna(parsed):
-        return None
-
-    if isinstance(parsed, datetime):
-        return parsed.date()
-    if isinstance(parsed, date):
-        return parsed
-
-    try:
-        return pd.to_datetime(parsed, errors="coerce").date()
-    except Exception:
-        return None
-
-
-def _normalize_planning_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    cols = {_normalize_column_name(c): c for c in df.columns}
-    required = {"id", "title", "start", "end"}
-    missing = [r for r in required if r not in cols]
-    if missing:
-        raise ValueError(
-            "Fichier combiné attendu avec colonnes au minimum: id,title,start,end[,group,milestone,progress,depends_on]"
-        )
-
-    rename_map = {}
-    for key in ["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]:
-        src = cols.get(key)
-        if src:
-            rename_map[src] = key
-
-    df_norm = df.rename(columns=rename_map).copy()
-    if "group" not in df_norm:
-        df_norm["group"] = ""
-    if "milestone" not in df_norm:
-        df_norm["milestone"] = 0
-    if "progress" not in df_norm:
-        df_norm["progress"] = 0
-    if "depends_on" not in df_norm:
-        df_norm["depends_on"] = ""
-    if "marker" not in df_norm:
-        df_norm["marker"] = ""
-
-    df_norm["id"] = df_norm["id"].fillna("").astype(str).str.strip()
-    df_norm["title"] = df_norm["title"].fillna("").astype(str)
-    df_norm["group"] = df_norm["group"].fillna("").astype(str)
-    df_norm["depends_on"] = df_norm["depends_on"].fillna("").astype(str)
-    df_norm["marker"] = df_norm["marker"].fillna("").astype(str)
-    df_norm["milestone"] = _safe_int_series(df_norm["milestone"], default=0)
-    df_norm["progress"] = pd.to_numeric(df_norm["progress"], errors="coerce").fillna(0)
-
-    return df_norm
-
-
-def _normalize_inputs_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["date", "label"])
-
-    cols = {_normalize_column_name(c): c for c in df.columns}
-    date_col = _find_column(cols, "date")
-    label_col = _find_column(cols, "label", "libelle", "titre")
-    if not date_col or not label_col:
-        raise ValueError("Le fichier inputs doit contenir: date,label")
-
-    df_norm = df.rename(columns={date_col: "date", label_col: "label"})
-    return df_norm[["date", "label"]]
-
-
-def _normalize_leave_zones_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["start", "end", "label"])
-
-    cols = {_normalize_column_name(c): c for c in df.columns}
-    start_col = _find_column(cols, "start", "debut", "début", "date_debut")
-    end_col = _find_column(cols, "end", "fin", "date_fin")
-    label_col = _find_column(cols, "label", "titre", "libelle", "libellé")
-    if not start_col or not end_col:
-        raise ValueError("Le fichier congés doit contenir: start,end[,label]")
-
-    rename_map = {start_col: "start", end_col: "end"}
-    if label_col:
-        rename_map[label_col] = "label"
-    df_norm = df.rename(columns=rename_map)
-
-    for col in ("start", "end"):
-        df_norm[col] = pd.to_datetime(df_norm[col], errors="coerce")
-
-    df_norm = df_norm.dropna(subset=["start", "end"])
-    if df_norm.empty:
-        return pd.DataFrame(columns=["start", "end", "label"])
-
-    df_norm["start"] = df_norm["start"].dt.date
-    df_norm["end"] = df_norm["end"].dt.date
-
-    if "label" not in df_norm:
-        df_norm["label"] = "Congés"
-    else:
-        df_norm["label"] = df_norm["label"].apply(
-            lambda v: "Congés" if (pd.isna(v) or not str(v).strip()) else str(v)
-        )
-
-    return df_norm[["start", "end", "label"]]
-
-
-def _normalize_holidays_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["date"])
-
-    cols = {_normalize_column_name(c): c for c in df.columns}
-    date_col = _find_column(cols, "date")
-    if not date_col:
-        raise ValueError("Le fichier jours_feries doit contenir: date")
-
-    df_norm = df.rename(columns={date_col: "date"})
-    return df_norm[["date"]]
-
-
-def _normalize_group_colors_dataframe(
-    df: pd.DataFrame, known_groups: list[str] | None = None
-) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["group", "color"])
-
-    cols = {_normalize_column_name(c): c for c in df.columns}
-    group_col = _find_column(cols, "group", "groupe")
-    color_col = _find_column(cols, "color", "colour", "couleur", "hex", "code")
-    if not group_col or not color_col:
-        raise ValueError("Le fichier group_colors doit contenir: group,color")
-
-    df_norm = df.rename(columns={group_col: "group", color_col: "color"})
-    df_norm = df_norm.dropna(subset=["group", "color"])
-    if df_norm.empty:
-        return pd.DataFrame(columns=["group", "color"])
-
-    df_norm["group"] = df_norm["group"].astype(str).str.strip()
-    df_norm["color"] = df_norm["color"].astype(str).str.strip()
-    df_norm = df_norm[df_norm["group"] != ""]
-
-    known = {g for g in (known_groups or []) if isinstance(g, str) and g}
-
-    def _clean_color(value: str) -> str | None:
-        if value is None:
-            return None
-        value = str(value).strip()
-        if not value:
-            return None
-        candidates = [value]
-        if not value.startswith("#"):
-            candidates.append(f"#{value}")
-        for cand in candidates:
-            try:
-                return mcolors.to_hex(mcolors.to_rgba(cand))
-            except ValueError:
-                continue
-        return None
-
-    cleaned: list[dict[str, str]] = []
-    for _, row in df_norm.iterrows():
-        group = row.get("group", "")
-        color = row.get("color", "")
-        if not group:
-            continue
-        if known and group not in known:
-            continue
-        color_hex = _clean_color(color)
-        if not color_hex:
-            continue
-        cleaned.append({"group": group, "color": color_hex})
-
-    if not cleaned:
-        return pd.DataFrame(columns=["group", "color"])
-
-    df_clean = pd.DataFrame(cleaned)
-    df_clean = df_clean.drop_duplicates(subset=["group"], keep="last").reset_index(drop=True)
-    return df_clean[["group", "color"]]
-
+# ============================== Session State Wrappers ==============================
 
 def _normalize_leave_zones_state():
     """Ensure the leave zones stored in the session are a clean DataFrame."""
+    st.session_state.leave_zones = normalize_leave_zones_df(st.session_state.get("leave_zones"))
 
-    today = pd.Timestamp(date.today())
-    default_row = {"start": today, "end": today, "label": "Congés"}
-
-    raw_value = st.session_state.get("leave_zones")
-
-    if raw_value is None:
-        df = pd.DataFrame([default_row])
-    elif isinstance(raw_value, pd.DataFrame):
-        df = raw_value.copy()
-    elif isinstance(raw_value, dict):
-        df = pd.DataFrame([raw_value])
-    elif isinstance(raw_value, (list, tuple)):
-        try:
-            df = pd.DataFrame(raw_value)
-        except (TypeError, ValueError):
-            df = pd.DataFrame()
-    else:
-        df = pd.DataFrame()
-
-    if df.empty:
-        df = pd.DataFrame([default_row])
-
-    for col in ("start", "end"):
-        if col in df:
-            df[col] = pd.to_datetime(df[col], errors="coerce").fillna(today)
-        else:
-            df[col] = today
-
-    if "label" in df:
-        def _clean_label(value):
-            if isinstance(value, str):
-                return value.strip() or "Congés"
-            if pd.isna(value):
-                return "Congés"
-            return str(value)
-
-        df["label"] = df["label"].apply(_clean_label)
-    else:
-        df["label"] = "Congés"
-
-    st.session_state.leave_zones = df[["start", "end", "label"]]
-
-
-def _data_width_in_pixels(ax, x_left, x_right):
-    p0 = ax.transData.transform((x_left, 0))
-    p1 = ax.transData.transform((x_right, 0))
-    return abs(p1[0] - p0[0])
-
-def _px_to_data_y(ax, px):
-    fig = ax.figure
-    fig.canvas.draw()
-    p0 = ax.transData.transform((0, 0))
-    p1 = ax.transData.transform((0, 1))
-    py_per_data = abs(p1[1] - p0[1])
-    return 0.0 if py_per_data == 0 else px / py_per_data
-
-def _fit_text_in_span(ax, text_str, x_center, y, x_left, x_right,
-                      max_font_size=10, min_font_size=6, padding_px=6, zorder=6,
-                      ha="center", va="center", clip_on=False):
-    """Place text at (x_center, y) and shrink font to fit within [x_left, x_right]."""
-    fig = ax.figure
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    available_px = max(_data_width_in_pixels(ax, x_left, x_right) - padding_px, 0)
-
-    for fs in range(max_font_size, min_font_size - 1, -1):
-        txt = ax.text(x_center, y, text_str, va=va, ha=ha,
-                      fontsize=fs, clip_on=clip_on, zorder=zorder)
-        bbox = txt.get_window_extent(renderer=renderer)
-        if bbox.width <= available_px:
-            return fs, txt
-        txt.remove()
-    return None, None
-
-def demo_dataframe():
-    df = pd.DataFrame([
-        ["T1", "Cadrage du projet", "2025-09-01", "2025-09-05", "Pilotage", 0, 20, ""],
-        ["T2", "Spécifications fonctionnelles", "2025-09-08", "2025-09-19", "Conception", 0, 0, "T1"],
-        ["T3", "Architecture technique", "2025-09-15", "2025-09-26", "Conception", 0, 0, "T1"],
-        ["M1", "Milestone: Specs validées", "2025-09-22", "2025-09-22", "Jalons", 1, 0, "T2,T3"],
-        ["T4", "Développement sprint 1", "2025-09-23", "2025-10-10", "Dév", 0, 0, "M1"],
-        ["T5", "Développement sprint 2", "2025-10-13", "2025-10-31", "Dév", 0, 0, "T4"],
-        ["T6", "Tests & Recette", "2025-11-03", "2025-11-14", "Qualité", 0, 0, "T5"],
-        ["M2", "Milestone: Go/No-Go", "2025-11-17", "2025-11-17", "Jalons", 1, 0, "T6"],
-    ], columns=["id", "title", "start", "end", "group", "milestone", "progress", "depends_on"])
-    return df
-
-def _read_table(file) -> pd.DataFrame:
-    """Read an uploaded CSV or Excel file with encoding and delimiter auto-detection."""
-    name = getattr(file, "name", "").lower()
-    if name.endswith((".xlsx", ".xls")):
-        return pd.read_excel(file)
-
-    raw_bytes = None
-    if hasattr(file, "getvalue"):
-        try:
-            raw_bytes = file.getvalue()
-        except Exception:
-            raw_bytes = None
-
-    def _reset():
-        if hasattr(file, "seek"):
-            try:
-                file.seek(0)
-            except Exception:
-                pass
-
-    def _detect_sep(text_sample: str) -> str:
-        first_line = next((ln for ln in text_sample.splitlines() if ln.strip()), "")
-        counts = {sep: first_line.count(sep) for sep in (";", ",", "\t")}
-        best_sep, best_count = max(counts.items(), key=lambda kv: kv[1])
-        return best_sep if best_count > 0 else ","
-
-    last_err = None
-    for enc in ("utf-8-sig", "utf-8", "cp1252"):
-        try:
-            if raw_bytes is not None:
-                sample = raw_bytes[:4096].decode(enc)
-                sep = _detect_sep(sample)
-                return pd.read_csv(io.BytesIO(raw_bytes), encoding=enc, sep=sep)
-            _reset()
-            return pd.read_csv(file, encoding=enc, sep=",")
-        except UnicodeDecodeError as e:
-            last_err = e
-            continue
-        except Exception as e:
-            last_err = e
-            continue
-    raise last_err if last_err is not None else ValueError("Impossible de lire le fichier CSV.")
-
-
-def parse_combined_file(file) -> tuple[pd.DataFrame, dict]:
-    name = getattr(file, "name", "").lower()
-    extras: dict[str, pd.DataFrame] = {}
-
-    if name.endswith((".xlsx", ".xls")):
-        sheets = pd.read_excel(file, sheet_name=None)
-        planning_df = None
-        for sheet_name, sheet_df in sheets.items():
-            try:
-                planning_df = _normalize_planning_dataframe(sheet_df)
-                extras["planning_sheet"] = sheet_name
-                break
-            except ValueError:
-                continue
-        if planning_df is None:
-            raise ValueError(
-                "Impossible de trouver une feuille avec les colonnes id,title,start,end dans le fichier combiné."
-            )
-
-        # Optional sheets
-        sheet_lookup = {_normalize_column_name(name): (name, df) for name, df in sheets.items()}
-        planning_groups = []
-        if "group" in planning_df:
-            planning_groups = [
-                g
-                for g in planning_df["group"].astype(str).fillna("").unique().tolist()
-                if g
-            ]
-        for _, aliases, normalizer, store_key in [
-            ("inputs", ("inputs", "annotations"), _normalize_inputs_dataframe, "inputs"),
-            ("leave_zones", ("leave_zones", "conges", "congés", "vacances"), _normalize_leave_zones_dataframe, "leave_zones"),
-            ("holidays", ("jours_feries", "joursferies", "holidays"), _normalize_holidays_dataframe, "holidays"),
-            (
-                "group_colors",
-                ("group_colors", "groupes_couleurs", "couleurs_groupes"),
-                lambda df, groups=planning_groups: _normalize_group_colors_dataframe(df, groups),
-                "group_colors",
-            ),
-        ]:
-            for alias in aliases:
-                alias_key = _normalize_column_name(alias)
-                if alias_key in sheet_lookup:
-                    raw_df = sheet_lookup[alias_key][1]
-                    try:
-                        extras[store_key] = normalizer(raw_df)
-                    except ValueError:
-                        pass
-                    break
-
-        return planning_df, extras
-
-    df = _read_table(file)
-    planning_df = _normalize_planning_dataframe(df)
-    return planning_df, extras
-
-def parse_activities_file(file) -> pd.DataFrame:
-    df = _read_table(file)
-    df = df.rename(columns={c: _normalize_column_name(c) for c in df.columns})
-    needed = {"id", "title", "start", "end"}
-    if not needed.issubset(set(df.columns)):
-        raise ValueError(
-            "Le fichier activities doit contenir: id,title,start,end[,group,progress,depends_on]"
-        )
-    if "progress" not in df:
-        df["progress"] = 0
-    df["id"] = df["id"].fillna("").astype(str).str.strip()
-    df["title"] = df["title"].fillna("").astype(str)
-    df["progress"] = pd.to_numeric(df["progress"], errors="coerce").fillna(0)
-    return df
-
-def parse_milestones_file(file) -> pd.DataFrame:
-    df = _read_table(file)
-    df = df.rename(columns={c: _normalize_column_name(c) for c in df.columns})
-    # accept either (id,title,date) or (id,title,start,end with same day)
-    if {"id", "title", "date"}.issubset(df.columns):
-        df["start"] = df["date"]
-        df["end"] = df["date"]
-    elif {"id", "title", "start", "end"}.issubset(df.columns):
-        pass
-    else:
-        raise ValueError(
-            "Le fichier milestones doit contenir: id,title,date OU id,title,start,end (start=end)."
-        )
-    df["id"] = df["id"].fillna("").astype(str).str.strip()
-    df["title"] = df["title"].fillna("").astype(str)
-    if "marker" not in df:
-        df["marker"] = "v"
-    df["marker"] = df["marker"].replace("", "v").fillna("v").astype(str)
-    if "group" not in df:
-        df["group"] = ""
-    df["group"] = df["group"].fillna("").astype(str)
-    if "depends_on" not in df:
-        df["depends_on"] = ""
-    df["depends_on"] = df["depends_on"].fillna("").astype(str)
-    df["milestone"] = 1
-    return df
-
-def parse_inputs_file(file) -> pd.DataFrame:
-    df = _read_table(file)
-    return _normalize_inputs_dataframe(df)
-
-def parse_holidays_file(file) -> pd.DataFrame:
-    df = _read_table(file)
-    return _normalize_holidays_dataframe(df)
-
-import datetime as dt
 
 def _init_editor_state():
+    default_tasks, default_ms, default_inputs = default_editor_dataframes()
     if "editor_tasks" not in st.session_state:
-        st.session_state.editor_tasks = pd.DataFrame([
-            {"id": "T1", "title": "Cadrage",
-             "start": dt.date(2025, 9, 1),
-             "end": dt.date(2025, 9, 5),
-             "group": "Pilotage", "progress": 0, "depends_on": ""},
-            {"id": "T2", "title": "Spécifications",
-             "start": dt.date(2025, 9, 8),
-             "end": dt.date(2025, 9, 19),
-             "group": "Conception", "progress": 0, "depends_on": "T1"},
-        ], columns=["id", "title", "start", "end", "group", "progress", "depends_on"])
-
+        st.session_state.editor_tasks = default_tasks
     if "editor_ms" not in st.session_state:
-        st.session_state.editor_ms = pd.DataFrame([
-            {
-                "id": "M1",
-                "title": "Specs validées",
-                "date": dt.date(2025, 9, 22),
-                "group": "Jalons",
-                "depends_on": "",
-                "marker": "v",
-            },
-        ], columns=["id", "title", "date", "group", "depends_on", "marker"])
-
+        st.session_state.editor_ms = default_ms
     if "editor_inputs" not in st.session_state:
-        st.session_state.editor_inputs = pd.DataFrame([
-            {"date": dt.date(2025, 9, 10), "label": "Input A"},
-        ], columns=["date", "label"])
+        st.session_state.editor_inputs = default_inputs
+
 
 def _init_editor_state_from_df(df_all: pd.DataFrame, df_inputs: pd.DataFrame, file_id: str = ""):
-    """Initialise the editor session_state from an uploaded CSV."""
-    ms_mask = _safe_int_series(df_all["milestone"], default=0) == 1 if "milestone" in df_all else pd.Series(False, index=df_all.index)
-    tasks = df_all[~ms_mask].copy()
-    tasks["progress"] = pd.to_numeric(tasks.get("progress", 0), errors="coerce").fillna(0)
-    for col in ("group", "depends_on"):
-        if col not in tasks:
-            tasks[col] = ""
-    tasks = tasks[["id", "title", "start", "end", "group", "progress", "depends_on"]]
-    tasks["id"] = tasks["id"].fillna("").astype(str).str.strip()
-    tasks["title"] = tasks["title"].fillna("").astype(str)
-    tasks["group"] = tasks["group"].fillna("").astype(str)
-    tasks["depends_on"] = tasks["depends_on"].fillna("").astype(str)
-
-    tasks["start"] = pd.to_datetime(tasks["start"], errors="coerce").dt.date
-    tasks["end"] = pd.to_datetime(tasks["end"], errors="coerce").dt.date
-
-    ms = df_all[ms_mask].copy()
-    ms = ms.rename(columns={"start": "date"})
-    if "marker" not in ms:
-        ms["marker"] = "v"
-    if "group" not in ms:
-        ms["group"] = ""
-    if "depends_on" not in ms:
-        ms["depends_on"] = ""
-    ms = ms[["id", "title", "date", "group", "depends_on", "marker"]]
-
-    ms["id"] = ms["id"].fillna("").astype(str).str.strip()
-    ms["title"] = ms["title"].fillna("").astype(str)
-    ms["group"] = ms["group"].fillna("").astype(str)
-    ms["depends_on"] = ms["depends_on"].fillna("").astype(str)
-    ms["marker"] = ms["marker"].replace("", "v").fillna("v").astype(str)
-
-    ms["date"] = pd.to_datetime(ms["date"], errors="coerce").dt.date
-
+    """Initialise the editor session_state from an uploaded CSV/Excel dataset."""
+    tasks, ms, inputs = editor_dataframes_from_df(df_all, df_inputs)
     st.session_state.editor_tasks = tasks
     st.session_state.editor_ms = ms
-    st.session_state.editor_inputs = df_inputs.copy()
-    if "date" in st.session_state.editor_inputs:
-        st.session_state.editor_inputs["date"] = pd.to_datetime(
-            st.session_state.editor_inputs["date"], errors="coerce"
-        ).dt.date
+    st.session_state.editor_inputs = inputs
     st.session_state.editor_source = "uploaded"
     st.session_state.editor_file = file_id
 
-def _validate_editors(df_tasks: pd.DataFrame, df_ms: pd.DataFrame):
-    errors = []
-    # Tâches : colonnes requises
-    req_t = {"id", "title", "start", "end"}
-    if not req_t.issubset(set(map(str.lower, df_tasks.columns))):
-        errors.append("Activités: colonnes requises manquantes (id,title,start,end).")
-    # Jalons : colonnes requises
-    req_m = {"id", "title", "date"}
-    if not req_m.issubset(set(map(str.lower, df_ms.columns))):
-        errors.append("Jalons: colonnes requises manquantes (id,title,date).")
-    if errors:
-        return errors
-
-    # Cast dates
-    for col in ["start", "end"]:
-        df_tasks[col] = pd.to_datetime(df_tasks[col], errors="coerce").dt.date
-    df_ms["date"] = pd.to_datetime(df_ms["date"], errors="coerce").dt.date
-    if "progress" in df_tasks:
-        df_tasks["progress"] = pd.to_numeric(df_tasks["progress"], errors="coerce")
-
-    # Lignes invalides
-    if df_tasks[["start", "end"]].isna().any().any():
-        errors.append("Activités: certaines dates start/end sont invalides.")
-    if "progress" in df_tasks and df_tasks["progress"].isna().any():
-        errors.append("Activités: certaines valeurs de progress sont invalides.")
-    if "progress" in df_tasks and ((df_tasks["progress"] < 0) | (df_tasks["progress"] > 100)).any():
-        errors.append("Activités: progress doit être entre 0 et 100.")
-    # start <= end (uniquement sur les lignes avec deux dates valides)
-    valid_dates = df_tasks["start"].notna() & df_tasks["end"].notna()
-    bad = df_tasks.loc[valid_dates & (df_tasks["start"] > df_tasks["end"])]
-    if not bad.empty:
-        errors.append(f"Activités: {len(bad)} ligne(s) avec start > end.")
-    # jalon (date non nulle)
-    if df_ms["date"].isna().any():
-        errors.append("Jalons: certaines dates sont invalides.")
-    # IDs uniques (sur l’ensemble)
-    ids = [str(x).strip() for x in list(df_tasks.get("id", [])) + list(df_ms.get("id", [])) if pd.notna(x) and str(x).strip()]
-    if len(ids) != len(set(ids)):
-        errors.append("IDs dupliqués entre activités/jalons.")
-
-    return errors
-
-def _build_df_all_from_editors(df_tasks: pd.DataFrame, df_ms: pd.DataFrame) -> pd.DataFrame:
-    # Normalise et fusionne
-    df_tasks = df_tasks.copy()
-    df_ms = df_ms.copy()
-    df_tasks["milestone"] = 0
-    df_tasks["id"] = df_tasks.get("id", "").fillna("").astype(str).str.strip() if "id" in df_tasks else ""
-    df_tasks["title"] = df_tasks.get("title", "").fillna("").astype(str) if "title" in df_tasks else ""
-    df_tasks["group"] = df_tasks.get("group", "")
-    df_tasks["group"] = df_tasks["group"].fillna("").astype(str) if hasattr(df_tasks["group"], "fillna") else ""
-    df_tasks["depends_on"] = df_tasks.get("depends_on", "")
-    df_tasks["depends_on"] = df_tasks["depends_on"].fillna("").astype(str) if hasattr(df_tasks["depends_on"], "fillna") else ""
-    df_tasks["marker"] = df_tasks.get("marker", "")
-    df_tasks["marker"] = df_tasks["marker"].fillna("").astype(str) if hasattr(df_tasks["marker"], "fillna") else ""
-    df_tasks["progress"] = pd.to_numeric(df_tasks.get("progress", 0), errors="coerce").fillna(0)
-    df_ms = df_ms.rename(columns={"date": "start"})
-    df_ms["end"] = df_ms["start"]
-    df_ms["id"] = df_ms["id"].fillna("").astype(str).str.strip() if "id" in df_ms else ""
-    df_ms["title"] = df_ms["title"].fillna("").astype(str) if "title" in df_ms else ""
-    df_ms["group"] = df_ms["group"].fillna("").astype(str) if "group" in df_ms else ""
-    df_ms["depends_on"] = df_ms["depends_on"].fillna("").astype(str) if "depends_on" in df_ms else ""
-    df_ms["milestone"] = 1
-    df_ms["marker"] = df_ms["marker"].replace("", "v").fillna("v").astype(str) if "marker" in df_ms else "v"
-    df_ms["progress"] = 0
-    df_ms = df_ms[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]]
-    df_tasks = df_tasks[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]]
-    df_all = pd.concat([df_tasks, df_ms], ignore_index=True)
-    return df_all
 
 # ============================== Sidebar ==============================
 # Titre de l'application dans la barre latérale
 st.sidebar.title("Gantt Planner")
 search_term = st.sidebar.text_input("Rechercher une option", help="Filtre les options disponibles")
 st.sidebar.header("⚙️ Options")
-
-import unicodedata
-
-def _norm(s: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFD", s or "") if unicodedata.category(c) != "Mn").lower()
 
 def expander_search(label: str, keywords=None, default=False, **kwargs):
     keys = [label] + (keywords or [])
@@ -1577,49 +815,18 @@ try:
                 df_export = _build_df_all_from_editors(
                     st.session_state.editor_tasks, st.session_state.editor_ms
                 )
-                buffer = io.BytesIO()
-                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                    df_export.to_excel(writer, sheet_name="planning", index=False)
-                    st.session_state.editor_inputs.to_excel(writer, sheet_name="inputs", index=False)
-                    export_group_series = (
-                        df_export["group"] if "group" in df_export else pd.Series(dtype=str)
-                    )
-                    export_groups = (
-                        pd.Series(export_group_series)
-                        .fillna("")
-                        .astype(str)
-                        .str.strip()
-                    )
-                    export_groups = export_groups[export_groups != ""].unique().tolist()
-                    state_group_colors = st.session_state.get("group_colors", {})
-                    group_color_rows = []
-                    for group_name in export_groups:
-                        raw_color = state_group_colors.get(group_name, "")
-                        color_value = ""
-                        if raw_color:
-                            try:
-                                color_value = mcolors.to_hex(mcolors.to_rgba(raw_color))
-                            except ValueError:
-                                color_value = raw_color
-                        group_color_rows.append({"group": group_name, "color": color_value})
-                    group_colors_export = (
-                        pd.DataFrame(group_color_rows)
-                        if group_color_rows
-                        else pd.DataFrame(columns=["group", "color"])
-                    )
-                    group_colors_export.to_excel(writer, sheet_name="group_colors", index=False)
-                    leave_zones_export = _normalize_leave_zones_dataframe(
-                        st.session_state.get(
-                            "leave_zones", pd.DataFrame(columns=["start", "end", "label"])
-                        )
-                    )
-                    leave_zones_export.to_excel(writer, sheet_name="leave_zones", index=False)
-                    holidays_export = _normalize_holidays_dataframe(df_holidays)
-                    holidays_export.to_excel(writer, sheet_name="jours_feries", index=False)
-                buffer.seek(0)
+                excel_bytes = build_excel_bytes(
+                    df_export,
+                    st.session_state.editor_inputs,
+                    group_colors_map=st.session_state.get("group_colors", {}),
+                    df_leave_zones=st.session_state.get(
+                        "leave_zones", pd.DataFrame(columns=["start", "end", "label"])
+                    ),
+                    df_holidays=df_holidays,
+                )
                 st.download_button(
                     "⬇️ Exporter Excel (donnees.xlsx)",
-                    buffer.getvalue(),
+                    excel_bytes,
                     "donnees.xlsx",
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="download_upload_excel",
@@ -1873,78 +1080,6 @@ else:
     df_tasks["duration_workdays"] = pd.Series(dtype="int64")
 
 # ============================== Filtres rapides ==============================
-def _apply_planning_filters(
-    tasks_df: pd.DataFrame,
-    ms_df: pd.DataFrame,
-    selected_groups: list[str],
-    search_query: str,
-    norm_fn,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Filter tasks and milestones while keeping milestones linked to kept tasks."""
-    if not selected_groups and not search_query:
-        return tasks_df, ms_df
-
-    q_norm = norm_fn(search_query)
-    filtered_tasks = tasks_df
-    if not tasks_df.empty:
-        t_mask = pd.Series(True, index=tasks_df.index)
-        if selected_groups:
-            t_mask &= tasks_df["group"].isin(selected_groups)
-        if q_norm:
-            t_mask &= (
-                tasks_df["id"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
-                | tasks_df["title"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
-            )
-        filtered_tasks = tasks_df[t_mask].copy()
-
-    filtered_ms = ms_df
-    if not ms_df.empty:
-        kept_task_ids = set(filtered_tasks["id"].astype(str).str.strip().tolist()) if not filtered_tasks.empty else set()
-        task_dep_ids = set()
-        if not filtered_tasks.empty and "depends_on" in filtered_tasks.columns:
-            for raw in filtered_tasks["depends_on"].dropna().astype(str):
-                for tok in raw.split(","):
-                    if tok.strip():
-                        task_dep_ids.add(tok.strip())
-
-        def _is_linked_to_kept_tasks(row) -> bool:
-            mid = str(getattr(row, "id", "")).strip()
-            if mid and mid in task_dep_ids:
-                return True
-            raw_deps = getattr(row, "depends_on", "")
-            if pd.notna(raw_deps):
-                for tok in str(raw_deps).split(","):
-                    if tok.strip() in kept_task_ids:
-                        return True
-            return False
-
-        m_mask = pd.Series(True, index=ms_df.index)
-        if selected_groups:
-            in_group = (
-                ms_df["group"].isin(selected_groups)
-                if "group" in ms_df.columns
-                else pd.Series(False, index=ms_df.index)
-            )
-            linked = pd.Series(
-                [_is_linked_to_kept_tasks(r) for r in ms_df.itertuples(index=False)],
-                index=ms_df.index,
-            )
-            m_mask &= in_group | linked
-        if q_norm:
-            q_hit = (
-                ms_df["id"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
-                | ms_df["title"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
-            )
-            linked_only = pd.Series(
-                [_is_linked_to_kept_tasks(r) for r in ms_df.itertuples(index=False)],
-                index=ms_df.index,
-            )
-            m_mask &= q_hit | linked_only
-        filtered_ms = ms_df[m_mask].copy()
-
-    return filtered_tasks, filtered_ms
-
-
 ms_groups = [
     g for g in df_ms["group"].dropna().astype(str).unique().tolist()
     if g.strip()
@@ -1976,24 +1111,6 @@ if selected_groups or task_search_query:
         st.stop()
 
 # ============================== X range (robuste) ==============================
-
-def _first_date_or_none(series):
-    try:
-        if series is None or len(series) == 0:
-            return None
-        s = pd.to_datetime(series, errors="coerce").dropna()
-        return s.min().date() if not s.empty else None
-    except Exception:
-        return None
-
-def _last_date_or_none(series):
-    try:
-        if series is None or len(series) == 0:
-            return None
-        s = pd.to_datetime(series, errors="coerce").dropna()
-        return s.max().date() if not s.empty else None
-    except Exception:
-        return None
 
 # Si aucune donnée, avertir et stopper proprement
 if df_all.empty and (df_inputs.empty if 'df_inputs' in locals() else True):
@@ -2031,12 +1148,6 @@ if data_min is None or data_max is None:
     data_max = today
 
 # overrides utilisateur
-def _parse_date_or(default, value):
-    try:
-        return pd.to_datetime(value if value else default)
-    except Exception:
-        return pd.to_datetime(default)
-
 x_min_user = _parse_date_or(data_min, x_min_val)
 x_max_user = _parse_date_or(data_max, x_max_val)
 
@@ -2724,12 +1835,7 @@ try:
     st.markdown("### Exports du graphique")
     png_dpi = st.selectbox("Résolution PNG (DPI)", [150, 200, 300], index=1, key="export_png_dpi")
 
-    png_buf = io.BytesIO()
-    fig.savefig(png_buf, format="png", dpi=png_dpi, bbox_inches="tight")
-    svg_buf = io.BytesIO()
-    fig.savefig(svg_buf, format="svg", bbox_inches="tight")
-    pdf_buf = io.BytesIO()
-    fig.savefig(pdf_buf, format="pdf", bbox_inches="tight")
+    png_bytes, svg_bytes, pdf_bytes = export_figure_bytes(fig, png_dpi=png_dpi, close_fig=False)
 finally:
     plt.close(fig)
 
@@ -2738,7 +1844,7 @@ exp_c1, exp_c2, exp_c3 = st.columns(3)
 with exp_c1:
     st.download_button(
         label=f"⬇️ Télécharger PNG ({png_dpi} dpi)",
-        data=png_buf.getvalue(),
+        data=png_bytes,
         file_name=f"planning_{timestamp_label}.png",
         mime="image/png",
         use_container_width=True,
@@ -2746,7 +1852,7 @@ with exp_c1:
 with exp_c2:
     st.download_button(
         label="⬇️ Télécharger SVG (vectoriel)",
-        data=svg_buf.getvalue(),
+        data=svg_bytes,
         file_name=f"planning_{timestamp_label}.svg",
         mime="image/svg+xml",
         use_container_width=True,
@@ -2754,7 +1860,7 @@ with exp_c2:
 with exp_c3:
     st.download_button(
         label="⬇️ Télécharger PDF (vectoriel)",
-        data=pdf_buf.getvalue(),
+        data=pdf_bytes,
         file_name=f"planning_{timestamp_label}.pdf",
         mime="application/pdf",
         use_container_width=True,

@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="fr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ProjectTimeline — Gantt interactif</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-brand">
+      <div class="brand-logo" aria-hidden="true">PT</div>
+      <div>
+        <h1 class="brand-title">ProjectTimeline</h1>
+        <p class="brand-subtitle" id="source-badge">Source : chargement…</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions" role="toolbar" aria-label="Actions principales">
+      <button type="button" class="btn btn-secondary" id="btn-demo" title="Charger le planning de démonstration">
+        Démo
+      </button>
+
+      <input type="file" id="file-import" accept=".csv,.xlsx,.xls" hidden />
+      <button type="button" class="btn btn-secondary" id="btn-import" title="Importer un fichier CSV ou Excel">
+        Importer
+      </button>
+
+      <div class="export-group" role="group" aria-label="Exporter le planning">
+        <span class="export-label">Export :</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-export="excel" title="Exporter en Excel (.xlsx)">Excel</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-export="csv" title="Exporter en CSV (.csv)">CSV</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-export="png" title="Exporter en image PNG haute définition">PNG</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-export="svg" title="Exporter en vectoriel SVG">SVG</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-export="pdf" title="Exporter en PDF haute définition">PDF</button>
+      </div>
+
+      <button type="button" class="btn btn-icon" id="btn-theme" aria-label="Basculer entre le thème clair et sombre" title="Changer de thème">
+        <span id="theme-icon" aria-hidden="true">🌙</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Bandeau KPIs -->
+    <section class="kpi-grid" aria-label="Indicateurs clés du planning">
+      <article class="kpi-card">
+        <span class="kpi-label">Activités</span>
+        <strong class="kpi-value" id="kpi-tasks">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Jalons</span>
+        <strong class="kpi-value" id="kpi-milestones">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Congés actifs</span>
+        <strong class="kpi-value" id="kpi-leaves">—</strong>
+      </article>
+      <article class="kpi-card kpi-card-wide">
+        <span class="kpi-label" id="kpi-period-label">Période</span>
+        <strong class="kpi-value kpi-value-sm" id="kpi-period">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Durée ouvrée</span>
+        <strong class="kpi-value" id="kpi-duration">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Avancement moy.</span>
+        <strong class="kpi-value" id="kpi-progress">—</strong>
+      </article>
+    </section>
+
+    <!-- Barre de chargement & messages -->
+    <div id="loading-bar" class="loading-bar" hidden aria-hidden="true"></div>
+    <div id="alert-container" class="alert-container" role="status" aria-live="polite"></div>
+
+    <!-- Navigation par onglets principaux -->
+    <nav class="tabs" role="tablist" aria-label="Vues principales">
+      <button type="button" class="tab-btn active" role="tab" id="tab-planning" aria-selected="true" aria-controls="panel-planning" data-tab="planning">
+        Planning
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-data" aria-selected="false" aria-controls="panel-data" data-tab="data" tabindex="-1">
+        Données
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-style" aria-selected="false" aria-controls="panel-style" data-tab="style" tabindex="-1">
+        Style
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-help" aria-selected="false" aria-controls="panel-help" data-tab="help" tabindex="-1">
+        Aide
+      </button>
+    </nav>
+
+    <!-- ONGLET : PLANNING -->
+    <section id="panel-planning" class="tab-panel active" role="tabpanel" aria-labelledby="tab-planning">
+      <div class="toolbar-card">
+        <div class="toolbar-row">
+          <div class="field field-grow">
+            <label for="opt-title">Titre du planning</label>
+            <input type="text" id="opt-title" placeholder="Ex. Planning projet 2025" autocomplete="off" />
+          </div>
+
+          <div class="field field-grow">
+            <label for="opt-search">Recherche (ID ou titre)</label>
+            <input type="search" id="opt-search" placeholder="Filtrer les tâches…" autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="opt-groups-toggle">Groupes</label>
+            <div class="multiselect" id="group-multiselect">
+              <button type="button" class="multiselect-trigger" id="opt-groups-toggle" aria-expanded="false" aria-haspopup="listbox">
+                <span id="opt-groups-summary">Tous les groupes</span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <div class="multiselect-menu" id="opt-groups-menu" role="listbox" aria-multiselectable="true" hidden></div>
+            </div>
+          </div>
+
+          <div class="field-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-filters">Réinitialiser filtres</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-zoom">Réinitialiser zoom</button>
+          </div>
+        </div>
+
+        <div class="toolbar-row toolbar-row-compact">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-show-today" checked />
+            <span>Ligne « Aujourd'hui »</span>
+          </label>
+          <div class="inline-field">
+            <label for="opt-today-date">Date</label>
+            <input type="date" id="opt-today-date" />
+          </div>
+          <div class="inline-field">
+            <label for="opt-today-label">Libellé</label>
+            <input type="text" id="opt-today-label" placeholder="Aujourd'hui" maxlength="40" />
+          </div>
+          <div class="inline-field">
+            <label for="opt-today-color">Couleur</label>
+            <input type="color" id="opt-today-color" value="#dc2626" />
+          </div>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-show-deps" checked />
+            <span>Dépendances</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-show-inputs" checked />
+            <span>Inputs</span>
+          </label>
+          <div class="inline-field">
+            <label for="opt-ms-labels">Libellés jalons</label>
+            <select id="opt-ms-labels">
+              <option value="auto" selected>Auto</option>
+              <option value="ids">IDs</option>
+              <option value="short">Courts</option>
+              <option value="full">Complets</option>
+              <option value="none">Masqués</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="chart-card">
+        <div id="gantt-legend" class="gantt-legend" aria-label="Légende du planning" hidden></div>
+        <div id="gantt-chart" class="gantt-chart" aria-label="Diagramme de Gantt interactif"></div>
+        <div id="milestone-legend" class="milestone-legend" aria-label="Liste récapitulative des jalons" hidden></div>
+        <div id="gantt-empty" class="empty-state" hidden>
+          <h2 id="empty-title">Aucune donnée à afficher</h2>
+          <p id="empty-desc">Chargez la démonstration ou importez un fichier CSV / Excel pour visualiser votre planning.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary" id="btn-empty-demo">Charger la démo</button>
+            <button type="button" class="btn btn-secondary" id="btn-empty-import">Importer un fichier</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-card" id="selection-inspector" hidden aria-live="polite">
+        <div class="inspector-header">
+          <span class="inspector-badge" id="inspector-type">Activité</span>
+          <strong id="inspector-title">—</strong>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-close-inspector" aria-label="Fermer la fiche">✕</button>
+        </div>
+        <div class="inspector-grid" id="inspector-details"></div>
+      </div>
+    </section>
+
+    <!-- ONGLET : DONNÉES -->
+    <section id="panel-data" class="tab-panel" role="tabpanel" aria-labelledby="tab-data" hidden>
+      <div class="subtabs" role="tablist" aria-label="Tables de données">
+        <button type="button" class="subtab-btn active" role="tab" id="subtab-tasks" aria-selected="true" aria-controls="subpanel-tasks" data-subtab="tasks">
+          Activités <span class="badge" id="count-tasks">0</span>
+        </button>
+        <button type="button" class="subtab-btn" role="tab" id="subtab-milestones" aria-selected="false" aria-controls="subpanel-milestones" data-subtab="milestones" tabindex="-1">
+          Jalons <span class="badge" id="count-milestones">0</span>
+        </button>
+        <button type="button" class="subtab-btn" role="tab" id="subtab-inputs" aria-selected="false" aria-controls="subpanel-inputs" data-subtab="inputs" tabindex="-1">
+          Inputs <span class="badge" id="count-inputs">0</span>
+        </button>
+        <button type="button" class="subtab-btn" role="tab" id="subtab-leave_zones" aria-selected="false" aria-controls="subpanel-leave_zones" data-subtab="leave_zones" tabindex="-1">
+          Congés <span class="badge" id="count-leave_zones">0</span>
+        </button>
+        <button type="button" class="subtab-btn" role="tab" id="subtab-holidays" aria-selected="false" aria-controls="subpanel-holidays" data-subtab="holidays" tabindex="-1">
+          Jours fériés <span class="badge" id="count-holidays">0</span>
+        </button>
+      </div>
+
+      <div id="subpanel-tasks" class="subtab-panel active" role="tabpanel" aria-labelledby="subtab-tasks">
+        <div class="table-toolbar">
+          <p class="table-hint">Les durées ouvrées sont recalculées automatiquement par le serveur Python.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-add-row="tasks">+ Ajouter une activité</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Titre</th>
+                <th>Début</th>
+                <th>Fin</th>
+                <th>Groupe</th>
+                <th>Avanc. (%)</th>
+                <th>Dépend de (IDs)</th>
+                <th class="col-num">Durée (j.o.)</th>
+                <th class="col-action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-tasks"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpanel-milestones" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-milestones" hidden>
+        <div class="table-toolbar">
+          <p class="table-hint">Les jalons acceptent des dépendances (IDs séparés par des virgules) et des marqueurs Matplotlib.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-add-row="milestones">+ Ajouter un jalon</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Titre</th>
+                <th>Date</th>
+                <th>Groupe</th>
+                <th>Dépend de (IDs)</th>
+                <th>Marqueur</th>
+                <th class="col-action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-milestones"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpanel-inputs" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-inputs" hidden>
+        <div class="table-toolbar">
+          <p class="table-hint">Les inputs apparaissent dans la bande supérieure du planning.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-add-row="inputs">+ Ajouter un input</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Libellé</th>
+                <th class="col-action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-inputs"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpanel-leave_zones" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-leave_zones" hidden>
+        <div class="table-toolbar">
+          <p class="table-hint">Les périodes de congés sont hachurées sur le graphique et exclues du calcul des jours ouvrés.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-add-row="leave_zones">+ Ajouter une période</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Début</th>
+                <th>Fin</th>
+                <th>Libellé</th>
+                <th class="col-action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-leave_zones"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpanel-holidays" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-holidays" hidden>
+        <div class="table-toolbar">
+          <p class="table-hint">Ces dates sont exclues du calcul des durées en jours ouvrés.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-add-row="holidays">+ Ajouter un jour férié</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th class="col-action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-holidays"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ONGLET : STYLE -->
+    <section id="panel-style" class="tab-panel" role="tabpanel" aria-labelledby="tab-style" hidden>
+      <div class="style-grid">
+        <article class="card">
+          <h2>Couleurs des groupes</h2>
+          <p class="card-desc">Personnalisez la palette appliquée aux activités dans Plotly et dans les exports Matplotlib.</p>
+          <div id="group-colors-list" class="color-list"></div>
+        </article>
+
+        <article class="card">
+          <h2>Calcul des durées</h2>
+          <p class="card-desc">Paramètre transmis au moteur Python pour le calcul des jours ouvrés.</p>
+          <label class="checkbox-block">
+            <input type="checkbox" id="opt-inclusive-duration" checked />
+            <span>
+              <strong>Durée inclusive</strong>
+              <small>Inclure le jour de fin dans le calcul de la durée ouvrée.</small>
+            </span>
+          </label>
+        </article>
+
+        <article class="card">
+          <h2>Thème d'affichage</h2>
+          <p class="card-desc">Basculer entre l'apparence claire et sombre (préférence sauvegardée localement).</p>
+          <div class="theme-switcher">
+            <button type="button" class="btn btn-secondary" data-set-theme="light">☀️ Thème clair</button>
+            <button type="button" class="btn btn-secondary" data-set-theme="dark">🌙 Thème sombre</button>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>Export image haute qualité</h2>
+          <p class="card-desc">Les exports PNG, SVG et PDF sont générés côté serveur par Matplotlib pour une netteté optimale.</p>
+          <div class="field">
+            <label for="opt-export-dpi">Résolution PNG / PDF (DPI)</label>
+            <select id="opt-export-dpi">
+              <option value="150">150 DPI (Écran léger)</option>
+              <option value="200" selected>200 DPI (Standard)</option>
+              <option value="300">300 DPI (Impression HD)</option>
+            </select>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" data-export="png">Télécharger PNG</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-export="svg">Télécharger SVG</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-export="pdf">Télécharger PDF</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ONGLET : AIDE -->
+    <section id="panel-help" class="tab-panel" role="tabpanel" aria-labelledby="tab-help" hidden>
+      <div class="help-grid">
+        <article class="card">
+          <h2>Formats de fichiers acceptés</h2>
+          <p class="card-desc">Importez un fichier <strong>CSV</strong> (séparateurs <code>,</code>, <code>;</code> ou tabulation, encodage UTF-8 / CP1252) ou un classeur <strong>Excel</strong> (<code>.xlsx</code>, <code>.xls</code>) de 10 Mo maximum.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Feuille Excel</th>
+                  <th>Colonnes attendues</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>planning</code></td>
+                  <td><code>id, title, start, end</code> (optionnelles : <code>group, milestone, progress, depends_on, marker</code>)</td>
+                </tr>
+                <tr>
+                  <td><code>inputs</code></td>
+                  <td><code>date, label</code></td>
+                </tr>
+                <tr>
+                  <td><code>leave_zones</code></td>
+                  <td><code>start, end</code> (optionnelle : <code>label</code>)</td>
+                </tr>
+                <tr>
+                  <td><code>jours_feries</code></td>
+                  <td><code>date</code></td>
+                </tr>
+                <tr>
+                  <td><code>group_colors</code></td>
+                  <td><code>group, color</code> (ex. <code>#1f77b4</code>)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>Marqueurs de jalons</h2>
+          <p class="card-desc">Symboles compatibles avec Plotly et l'export HD Matplotlib :</p>
+          <ul class="marker-list">
+            <li><code>v</code> — Triangle bas (défaut)</li>
+            <li><code>^</code> — Triangle haut</li>
+            <li><code>o</code> — Cercle</li>
+            <li><code>s</code> — Carré</li>
+            <li><code>D</code> — Losange</li>
+            <li><code>*</code> — Étoile</li>
+            <li><code>P</code> — Pentagone</li>
+            <li><code>X</code> — Croix</li>
+          </ul>
+          <h3 class="help-subtitle">Navigation clavier</h3>
+          <p class="card-desc">Sur les onglets principaux et les sous-onglets de données : utilisez <code>←</code>, <code>→</code>, <code>Début</code> et <code>Fin</code> pour naviguer rapidement.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
