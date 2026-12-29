@@ -4,6 +4,8 @@
 
 import io
 import math
+import zlib
+import hashlib
 import unicodedata
 from html import escape
 import pandas as pd
@@ -14,6 +16,7 @@ import matplotlib.dates as mdates
 import matplotlib.transforms as transforms
 import matplotlib.colors as mcolors
 from matplotlib.lines import Line2D
+from matplotlib.markers import MarkerStyle
 from datetime import datetime, date, timedelta, timezone
 from itertools import zip_longest
 
@@ -36,6 +39,133 @@ def _find_column(cols: dict, *candidates: str) -> str | None:
         if key in cols:
             return cols[key]
     return None
+
+
+def _safe_int_series(values, default: int = 0) -> pd.Series:
+    """Safely convert a Series/iterable to integer values, filling invalid entries."""
+    return pd.to_numeric(values, errors="coerce").fillna(default).astype(int)
+
+
+def _safe_marker(marker, default: str = "v") -> str:
+    """Validate a Matplotlib marker symbol, falling back to default if invalid."""
+    cand = default if (marker is None or (isinstance(marker, float) and math.isnan(marker))) else str(marker).strip()
+    if not cand:
+        return default
+    try:
+        MarkerStyle(cand)
+        return cand
+    except ValueError:
+        return default
+
+
+def _safe_strftime(dt_obj, fmt: str, fallback: str = "%d/%m") -> str:
+    """Format a date/datetime safely without crashing on bad user strftime patterns."""
+    try:
+        return dt_obj.strftime(fmt)
+    except Exception:
+        return dt_obj.strftime(fallback)
+
+
+def _safe_date_formatter(fmt: str, fallback: str = "%d %b %Y") -> mdates.DateFormatter:
+    """Return a Matplotlib DateFormatter, falling back if user format is invalid."""
+    try:
+        date(2025, 1, 15).strftime(fmt)
+        return mdates.DateFormatter(fmt)
+    except Exception:
+        return mdates.DateFormatter(fallback)
+
+
+def _safe_format_duration(dur_fmt: str, dur_unit: str, duration_days: int, duration_weeks: float) -> str:
+    """Format task duration safely without crashing on invalid format strings."""
+    try:
+        if dur_unit == "Jours":
+            return dur_fmt.format(d=duration_days, w=duration_weeks)
+        return dur_fmt.format(w=duration_weeks, d=duration_days)
+    except Exception:
+        return f"{duration_days} j" if dur_unit == "Jours" else f"{duration_weeks:.1f} sem"
+
+
+def _file_signature(uploaded_file) -> str:
+    """Build a content-based signature (name + sha256) for an uploaded file."""
+    if uploaded_file is None:
+        return ""
+    name = getattr(uploaded_file, "name", "")
+    try:
+        raw = uploaded_file.getvalue()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        return f"{name}:{digest}"
+    except Exception:
+        return name
+
+
+def _stable_color_index(identifier, fallback_label, palette_len: int) -> int:
+    """Return a deterministic palette index independent of sort order."""
+    if palette_len <= 0:
+        return 0
+    key = "" if (identifier is None or pd.isna(identifier)) else str(identifier).strip()
+    if not key:
+        key = "" if (fallback_label is None or pd.isna(fallback_label)) else str(fallback_label).strip()
+    return zlib.crc32(key.encode("utf-8")) % palette_len
+
+
+def _compute_kpi_metrics(
+    df_tasks: pd.DataFrame,
+    df_ms: pd.DataFrame,
+    leave_zones: list[dict],
+    inclusive_duration: bool,
+    busdaycal=None,
+) -> dict:
+    """Compute compact KPI summary metrics for the displayed planning."""
+    n_tasks = len(df_tasks)
+    n_ms = len(df_ms)
+    n_leaves = len(leave_zones)
+
+    date_starts = []
+    date_ends = []
+    if not df_tasks.empty:
+        date_starts.extend(d for d in df_tasks["start"].tolist() if d is not None and not pd.isna(d))
+        date_ends.extend(d for d in df_tasks["end"].tolist() if d is not None and not pd.isna(d))
+    if not df_ms.empty:
+        date_starts.extend(d for d in df_ms["start"].tolist() if d is not None and not pd.isna(d))
+        date_ends.extend(d for d in df_ms["end"].tolist() if d is not None and not pd.isna(d))
+
+    if date_starts and date_ends:
+        p_min = min(date_starts)
+        p_max = max(date_ends)
+        total_workdays = business_days_between(
+            p_min, p_max, inclusive=inclusive_duration, busdaycal=busdaycal
+        )
+        if p_min.year == p_max.year:
+            period_label = f"Période ({p_min.year})"
+            period_str = f"{p_min.strftime('%d/%m')} → {p_max.strftime('%d/%m')}"
+        else:
+            period_label = "Période"
+            period_str = f"{p_min.strftime('%d/%m/%y')} → {p_max.strftime('%d/%m/%y')}"
+    else:
+        total_workdays = 0
+        period_label = "Période"
+        period_str = "—"
+
+    weighted_progress = 0.0
+    if not df_tasks.empty and "progress" in df_tasks.columns:
+        prog = pd.to_numeric(df_tasks["progress"], errors="coerce").fillna(0.0).clip(0.0, 100.0)
+        weights = (
+            pd.to_numeric(df_tasks["duration_workdays"], errors="coerce").fillna(0.0).clip(lower=0.0)
+            if "duration_workdays" in df_tasks.columns
+            else pd.Series(1.0, index=df_tasks.index)
+        )
+        w_sum = float(weights.sum())
+        weighted_progress = float((prog * weights).sum() / w_sum) if w_sum > 0 else float(prog.mean())
+
+    return {
+        "n_tasks": n_tasks,
+        "n_ms": n_ms,
+        "n_leaves": n_leaves,
+        "period_label": period_label,
+        "period_str": period_str,
+        "total_workdays": total_workdays,
+        "weighted_progress": weighted_progress,
+    }
 
 # ============================== Helpers ==============================
 
@@ -212,11 +342,12 @@ def _normalize_planning_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     if "marker" not in df_norm:
         df_norm["marker"] = ""
 
-    df_norm["id"] = df_norm["id"].astype(str)
-    df_norm["title"] = df_norm["title"].astype(str)
+    df_norm["id"] = df_norm["id"].fillna("").astype(str).str.strip()
+    df_norm["title"] = df_norm["title"].fillna("").astype(str)
     df_norm["group"] = df_norm["group"].fillna("").astype(str)
     df_norm["depends_on"] = df_norm["depends_on"].fillna("").astype(str)
     df_norm["marker"] = df_norm["marker"].fillna("").astype(str)
+    df_norm["milestone"] = _safe_int_series(df_norm["milestone"], default=0)
     df_norm["progress"] = pd.to_numeric(df_norm["progress"], errors="coerce").fillna(0)
 
     return df_norm
@@ -436,11 +567,47 @@ def demo_dataframe():
     return df
 
 def _read_table(file) -> pd.DataFrame:
-    """Read an uploaded CSV or Excel file."""
+    """Read an uploaded CSV or Excel file with encoding and delimiter auto-detection."""
     name = getattr(file, "name", "").lower()
     if name.endswith((".xlsx", ".xls")):
         return pd.read_excel(file)
-    return pd.read_csv(file)
+
+    raw_bytes = None
+    if hasattr(file, "getvalue"):
+        try:
+            raw_bytes = file.getvalue()
+        except Exception:
+            raw_bytes = None
+
+    def _reset():
+        if hasattr(file, "seek"):
+            try:
+                file.seek(0)
+            except Exception:
+                pass
+
+    def _detect_sep(text_sample: str) -> str:
+        first_line = next((ln for ln in text_sample.splitlines() if ln.strip()), "")
+        counts = {sep: first_line.count(sep) for sep in (";", ",", "\t")}
+        best_sep, best_count = max(counts.items(), key=lambda kv: kv[1])
+        return best_sep if best_count > 0 else ","
+
+    last_err = None
+    for enc in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            if raw_bytes is not None:
+                sample = raw_bytes[:4096].decode(enc)
+                sep = _detect_sep(sample)
+                return pd.read_csv(io.BytesIO(raw_bytes), encoding=enc, sep=sep)
+            _reset()
+            return pd.read_csv(file, encoding=enc, sep=",")
+        except UnicodeDecodeError as e:
+            last_err = e
+            continue
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err if last_err is not None else ValueError("Impossible de lire le fichier CSV.")
 
 
 def parse_combined_file(file) -> tuple[pd.DataFrame, dict]:
@@ -500,20 +667,22 @@ def parse_combined_file(file) -> tuple[pd.DataFrame, dict]:
 
 def parse_activities_file(file) -> pd.DataFrame:
     df = _read_table(file)
-    df = df.rename(columns={c: c.lower().strip() for c in df.columns})
-    needed = {"id","title","start","end"}
+    df = df.rename(columns={c: _normalize_column_name(c) for c in df.columns})
+    needed = {"id", "title", "start", "end"}
     if not needed.issubset(set(df.columns)):
         raise ValueError(
             "Le fichier activities doit contenir: id,title,start,end[,group,progress,depends_on]"
         )
     if "progress" not in df:
         df["progress"] = 0
+    df["id"] = df["id"].fillna("").astype(str).str.strip()
+    df["title"] = df["title"].fillna("").astype(str)
     df["progress"] = pd.to_numeric(df["progress"], errors="coerce").fillna(0)
     return df
 
 def parse_milestones_file(file) -> pd.DataFrame:
     df = _read_table(file)
-    df = df.rename(columns={c: c.lower() for c in df.columns})
+    df = df.rename(columns={c: _normalize_column_name(c) for c in df.columns})
     # accept either (id,title,date) or (id,title,start,end with same day)
     if {"id", "title", "date"}.issubset(df.columns):
         df["start"] = df["date"]
@@ -524,9 +693,17 @@ def parse_milestones_file(file) -> pd.DataFrame:
         raise ValueError(
             "Le fichier milestones doit contenir: id,title,date OU id,title,start,end (start=end)."
         )
+    df["id"] = df["id"].fillna("").astype(str).str.strip()
+    df["title"] = df["title"].fillna("").astype(str)
     if "marker" not in df:
         df["marker"] = "v"
     df["marker"] = df["marker"].replace("", "v").fillna("v").astype(str)
+    if "group" not in df:
+        df["group"] = ""
+    df["group"] = df["group"].fillna("").astype(str)
+    if "depends_on" not in df:
+        df["depends_on"] = ""
+    df["depends_on"] = df["depends_on"].fillna("").astype(str)
     df["milestone"] = 1
     return df
 
@@ -559,9 +736,11 @@ def _init_editor_state():
                 "id": "M1",
                 "title": "Specs validées",
                 "date": dt.date(2025, 9, 22),
+                "group": "Jalons",
+                "depends_on": "",
                 "marker": "v",
             },
-        ], columns=["id", "title", "date", "marker"])
+        ], columns=["id", "title", "date", "group", "depends_on", "marker"])
 
     if "editor_inputs" not in st.session_state:
         st.session_state.editor_inputs = pd.DataFrame([
@@ -570,35 +749,45 @@ def _init_editor_state():
 
 def _init_editor_state_from_df(df_all: pd.DataFrame, df_inputs: pd.DataFrame, file_id: str = ""):
     """Initialise the editor session_state from an uploaded CSV."""
-    tasks = df_all[df_all.get("milestone", 0).astype(int) != 1].copy()
+    ms_mask = _safe_int_series(df_all["milestone"], default=0) == 1 if "milestone" in df_all else pd.Series(False, index=df_all.index)
+    tasks = df_all[~ms_mask].copy()
     tasks["progress"] = pd.to_numeric(tasks.get("progress", 0), errors="coerce").fillna(0)
+    for col in ("group", "depends_on"):
+        if col not in tasks:
+            tasks[col] = ""
     tasks = tasks[["id", "title", "start", "end", "group", "progress", "depends_on"]]
-    tasks["id"] = tasks["id"].astype(str)
-    tasks["title"] = tasks["title"].astype(str)
+    tasks["id"] = tasks["id"].fillna("").astype(str).str.strip()
+    tasks["title"] = tasks["title"].fillna("").astype(str)
     tasks["group"] = tasks["group"].fillna("").astype(str)
     tasks["depends_on"] = tasks["depends_on"].fillna("").astype(str)
 
-    tasks["start"] = pd.to_datetime(tasks["start"]).dt.date
-    tasks["end"] = pd.to_datetime(tasks["end"]).dt.date
+    tasks["start"] = pd.to_datetime(tasks["start"], errors="coerce").dt.date
+    tasks["end"] = pd.to_datetime(tasks["end"], errors="coerce").dt.date
 
-    ms = df_all[df_all.get("milestone", 0).astype(int) == 1].copy()
+    ms = df_all[ms_mask].copy()
     ms = ms.rename(columns={"start": "date"})
     if "marker" not in ms:
         ms["marker"] = "v"
-    ms = ms[["id", "title", "date", "marker"]]
+    if "group" not in ms:
+        ms["group"] = ""
+    if "depends_on" not in ms:
+        ms["depends_on"] = ""
+    ms = ms[["id", "title", "date", "group", "depends_on", "marker"]]
 
-    ms["id"] = ms["id"].astype(str)
-    ms["title"] = ms["title"].astype(str)
+    ms["id"] = ms["id"].fillna("").astype(str).str.strip()
+    ms["title"] = ms["title"].fillna("").astype(str)
+    ms["group"] = ms["group"].fillna("").astype(str)
+    ms["depends_on"] = ms["depends_on"].fillna("").astype(str)
     ms["marker"] = ms["marker"].replace("", "v").fillna("v").astype(str)
 
-    ms["date"] = pd.to_datetime(ms["date"]).dt.date
+    ms["date"] = pd.to_datetime(ms["date"], errors="coerce").dt.date
 
     st.session_state.editor_tasks = tasks
     st.session_state.editor_ms = ms
     st.session_state.editor_inputs = df_inputs.copy()
     if "date" in st.session_state.editor_inputs:
         st.session_state.editor_inputs["date"] = pd.to_datetime(
-            st.session_state.editor_inputs["date"]
+            st.session_state.editor_inputs["date"], errors="coerce"
         ).dt.date
     st.session_state.editor_source = "uploaded"
     st.session_state.editor_file = file_id
@@ -606,39 +795,40 @@ def _init_editor_state_from_df(df_all: pd.DataFrame, df_inputs: pd.DataFrame, fi
 def _validate_editors(df_tasks: pd.DataFrame, df_ms: pd.DataFrame):
     errors = []
     # Tâches : colonnes requises
-    req_t = {"id","title","start","end"}
+    req_t = {"id", "title", "start", "end"}
     if not req_t.issubset(set(map(str.lower, df_tasks.columns))):
         errors.append("Activités: colonnes requises manquantes (id,title,start,end).")
     # Jalons : colonnes requises
-    req_m = {"id","title","date"}
+    req_m = {"id", "title", "date"}
     if not req_m.issubset(set(map(str.lower, df_ms.columns))):
         errors.append("Jalons: colonnes requises manquantes (id,title,date).")
+    if errors:
+        return errors
 
     # Cast dates
-    for col in ["start","end"]:
-        if col in df_tasks:
-            df_tasks[col] = pd.to_datetime(df_tasks[col], errors="coerce").dt.date
-    if "date" in df_ms:
-        df_ms["date"] = pd.to_datetime(df_ms["date"], errors="coerce").dt.date
+    for col in ["start", "end"]:
+        df_tasks[col] = pd.to_datetime(df_tasks[col], errors="coerce").dt.date
+    df_ms["date"] = pd.to_datetime(df_ms["date"], errors="coerce").dt.date
     if "progress" in df_tasks:
         df_tasks["progress"] = pd.to_numeric(df_tasks["progress"], errors="coerce")
 
     # Lignes invalides
-    if df_tasks[["start","end"]].isna().any().any():
+    if df_tasks[["start", "end"]].isna().any().any():
         errors.append("Activités: certaines dates start/end sont invalides.")
     if "progress" in df_tasks and df_tasks["progress"].isna().any():
         errors.append("Activités: certaines valeurs de progress sont invalides.")
     if "progress" in df_tasks and ((df_tasks["progress"] < 0) | (df_tasks["progress"] > 100)).any():
         errors.append("Activités: progress doit être entre 0 et 100.")
-    # start <= end
-    bad = df_tasks[(df_tasks["start"] > df_tasks["end"])]
+    # start <= end (uniquement sur les lignes avec deux dates valides)
+    valid_dates = df_tasks["start"].notna() & df_tasks["end"].notna()
+    bad = df_tasks.loc[valid_dates & (df_tasks["start"] > df_tasks["end"])]
     if not bad.empty:
         errors.append(f"Activités: {len(bad)} ligne(s) avec start > end.")
     # jalon (date non nulle)
     if df_ms["date"].isna().any():
         errors.append("Jalons: certaines dates sont invalides.")
     # IDs uniques (sur l’ensemble)
-    ids = list(df_tasks.get("id",[])) + list(df_ms.get("id",[]))
+    ids = [str(x).strip() for x in list(df_tasks.get("id", [])) + list(df_ms.get("id", [])) if pd.notna(x) and str(x).strip()]
     if len(ids) != len(set(ids)):
         errors.append("IDs dupliqués entre activités/jalons.")
 
@@ -649,20 +839,23 @@ def _build_df_all_from_editors(df_tasks: pd.DataFrame, df_ms: pd.DataFrame) -> p
     df_tasks = df_tasks.copy()
     df_ms = df_ms.copy()
     df_tasks["milestone"] = 0
+    df_tasks["id"] = df_tasks.get("id", "").fillna("").astype(str).str.strip() if "id" in df_tasks else ""
+    df_tasks["title"] = df_tasks.get("title", "").fillna("").astype(str) if "title" in df_tasks else ""
     df_tasks["group"] = df_tasks.get("group", "")
-    df_tasks["group"] = df_tasks["group"].fillna("").astype(str)
+    df_tasks["group"] = df_tasks["group"].fillna("").astype(str) if hasattr(df_tasks["group"], "fillna") else ""
     df_tasks["depends_on"] = df_tasks.get("depends_on", "")
-    df_tasks["depends_on"] = df_tasks["depends_on"].fillna("").astype(str)
+    df_tasks["depends_on"] = df_tasks["depends_on"].fillna("").astype(str) if hasattr(df_tasks["depends_on"], "fillna") else ""
     df_tasks["marker"] = df_tasks.get("marker", "")
-    df_tasks["marker"] = df_tasks["marker"].fillna("").astype(str)
+    df_tasks["marker"] = df_tasks["marker"].fillna("").astype(str) if hasattr(df_tasks["marker"], "fillna") else ""
     df_tasks["progress"] = pd.to_numeric(df_tasks.get("progress", 0), errors="coerce").fillna(0)
     df_ms = df_ms.rename(columns={"date": "start"})
     df_ms["end"] = df_ms["start"]
-    df_ms["group"] = ""
-    df_ms["depends_on"] = ""
+    df_ms["id"] = df_ms["id"].fillna("").astype(str).str.strip() if "id" in df_ms else ""
+    df_ms["title"] = df_ms["title"].fillna("").astype(str) if "title" in df_ms else ""
+    df_ms["group"] = df_ms["group"].fillna("").astype(str) if "group" in df_ms else ""
+    df_ms["depends_on"] = df_ms["depends_on"].fillna("").astype(str) if "depends_on" in df_ms else ""
     df_ms["milestone"] = 1
-    df_ms["marker"] = df_ms.get("marker", "v")
-    df_ms["marker"] = df_ms["marker"].replace("", "v").fillna("v").astype(str)
+    df_ms["marker"] = df_ms["marker"].replace("", "v").fillna("v").astype(str) if "marker" in df_ms else "v"
     df_ms["progress"] = 0
     df_ms = df_ms[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]]
     df_tasks = df_tasks[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]]
@@ -686,19 +879,26 @@ def expander_search(label: str, keywords=None, default=False, **kwargs):
     return st.expander(label, expanded=expanded, **kwargs)
 
 SEARCH_CATALOG = {
-    "Grille": "Axe X",
-    "Plage temporelle": "Axe X",
-    "Flèche": "Axe X",
-    "Barres": "Activités",
-    "Titres & Durées": "Activités",
-    "Dates & end-caps": "Activités",
-    "Inputs (optionnel) — date, label": "Annotations",
-    "Zone hachurée": "Annotations",
-    "Couleurs des groupes": "Activités",
+    "Grille": ("Axe X", ["rotation des dates", "quadrillage", "week-ends", "grille sur", "graduations", "format des dates"]),
+    "Plage temporelle": ("Axe X", ["x min", "x max", "marge aux extrémités", "dates"]),
+    "Flèche": ("Axe X", ["couleur flèche", "épaisseur flèche", "taille pointe"]),
+    "Barres": ("Activités", ["bandes", "hauteur", "légende", "transparence"]),
+    "Titres & Durées": ("Activités", ["titre", "durée", "progression", "aligner", "format"]),
+    "Dates & end-caps": ("Activités", ["dates", "end-caps", "aujourd'hui", "statut"]),
+    "Couleurs des groupes": ("Activités", ["couleur", "groupe", "palette"]),
+    "Jalons": ("Annotations", ["jalons", "milestones", "marqueurs", "lignes verticales"]),
+    "Inputs (optionnel) — date, label": ("Annotations", ["inputs", "annotations", "flèches"]),
+    "Zone hachurée": ("Annotations", ["congés", "vacances", "hachures", "indisponibilités"]),
+    "Dépendances": ("Dépendances", ["flèches", "courbe", "orthogonale", "liaisons"]),
 }
 
 if search_term:
-    matches = {k: v for k, v in SEARCH_CATALOG.items() if _norm(search_term) in _norm(k)}
+    norm_q = _norm(search_term)
+    matches = {
+        k: sec
+        for k, (sec, kws) in SEARCH_CATALOG.items()
+        if any(norm_q in _norm(tok) for tok in [k, sec] + kws)
+    }
     if matches:
         st.sidebar.markdown("**Options trouvées :**")
         for k, v in matches.items():
@@ -916,6 +1116,8 @@ with tabs[1]:
         titles_above = st.checkbox("Titres au-dessus des barres", value=True, help="Place les titres au-dessus des barres")
         title_max_fs = st.slider("Taille max titres", 6, 18, 10, help="Taille maximale des titres")
         title_min_fs = st.slider("Taille min titres", 4, 12, 6, help="Taille minimale des titres")
+        if title_min_fs > title_max_fs:
+            title_min_fs = title_max_fs
         title_gap_px = st.slider("Décalage vertical titres (px)", 0, 20, 6, help="Décalage vertical des titres")
         title_padding_px = st.slider("Marge interne titres (px)", 0, 20, 6, help="Marge autour du texte du titre")
         title_align_start = st.checkbox(
@@ -959,7 +1161,30 @@ with tabs[1]:
         )
         draw_endcaps = st.checkbox("Traits verticaux aux extrémités", value=False, help="Dessine des traits aux extrémités des barres")
         endcap_len = st.slider("Longueur end-caps (en Y)", 0.1, 1.0, 0.35, step=0.05, help="Longueur des traits de fin")
-        show_today_line = st.checkbox("Ligne aujourd’hui", value=True, help="Affiche une ligne pour la date actuelle")
+        show_today_line = st.checkbox("Ligne aujourd’hui", value=True, help="Affiche une ligne verticale de date de statut")
+        st.session_state.setdefault("today_line_date", date.today())
+        st.session_state.setdefault("today_line_label", "Aujourd'hui")
+        st.session_state.setdefault("today_line_color", "#dc2626")
+        if show_today_line:
+            today_line_date = st.date_input(
+                "Date de la ligne de statut",
+                format="YYYY-MM-DD",
+                key="today_line_date",
+                help="Par défaut la date du jour ; modifiable pour figer une revue (Copil).",
+            )
+            today_line_label = st.text_input(
+                "Libellé de la ligne",
+                key="today_line_label",
+                help="Texte affiché discrètement en haut de la ligne verticale.",
+            )
+            today_line_color = st.color_picker(
+                "Couleur de la ligne",
+                key="today_line_color",
+            )
+        else:
+            today_line_date = st.session_state.get("today_line_date", date.today())
+            today_line_label = st.session_state.get("today_line_label", "")
+            today_line_color = st.session_state.get("today_line_color", "#dc2626")
 
 with tabs[2]:
     st.subheader("Annotations")
@@ -1101,7 +1326,7 @@ with tabs[2]:
             )
             input_date_fmt = (
                 st.text_input(
-                    "Format date input",
+                    "Format date input (strftime)",
                     "%d/%m",
                     help="Format d'affichage de la date",
                 )
@@ -1140,6 +1365,7 @@ with tabs[2]:
             st.caption(
                 "Ajoutez plusieurs plages de dates à hachurer. Par défaut, chaque zone s'intitule 'Congés'."
             )
+            lz_sig = st.session_state.get("leave_zones_source", "default")
             leave_zones_df = st.data_editor(
                 st.session_state.leave_zones,
                 num_rows="dynamic",
@@ -1150,7 +1376,7 @@ with tabs[2]:
                     "label": st.column_config.TextColumn("Titre", default="Congés", width="medium"),
                 },
                 hide_index=True,
-                key="leave_zones_editor",
+                key=f"leave_zones_editor_{lz_sig}",
             )
             if leave_zones_df is not None:
                 st.session_state.leave_zones = leave_zones_df
@@ -1245,10 +1471,14 @@ try:
         else:
             df_inputs = combined_meta.get("inputs", pd.DataFrame(columns=["date", "label"]))
 
+        combined_file_id = _file_signature(uploaded_combined)
         if combined_meta.get("leave_zones") is not None:
-            st.session_state.leave_zones = combined_meta["leave_zones"].copy()
+            if st.session_state.get("leave_zones_source") != combined_file_id:
+                st.session_state.leave_zones = combined_meta["leave_zones"].copy()
+                st.session_state.leave_zones_source = combined_file_id
+        elif st.session_state.get("leave_zones_source") != combined_file_id:
+            st.session_state.leave_zones_source = combined_file_id
 
-        combined_file_id = getattr(uploaded_combined, "name", "")
         group_colors_df = combined_meta.get("group_colors")
         if group_colors_df is not None and not group_colors_df.empty:
             if st.session_state.get("group_colors_source") != combined_file_id:
@@ -1294,7 +1524,11 @@ try:
                 key="editor_tasks_uploaded",
             )
 
-            st.markdown("**Jalons** (id, title, date, marker)")
+            st.markdown("**Jalons** (id, title, date, group, depends_on, marker)")
+            if "group" not in st.session_state.editor_ms:
+                st.session_state.editor_ms["group"] = ""
+            if "depends_on" not in st.session_state.editor_ms:
+                st.session_state.editor_ms["depends_on"] = ""
             editor_ms = st.data_editor(
                 st.session_state.editor_ms,
                 num_rows="dynamic",
@@ -1303,6 +1537,8 @@ try:
                     "id": st.column_config.TextColumn("id"),
                     "title": st.column_config.TextColumn("title", width="medium"),
                     "date": st.column_config.DateColumn("date"),
+                    "group": st.column_config.TextColumn("group", width="small"),
+                    "depends_on": st.column_config.TextColumn("depends_on", help="IDs séparés par des virgules"),
                     "marker": st.column_config.TextColumn(
                         "marker", help="Symbole Matplotlib (v, o, s, ^, ...)", width="small"
                     ),
@@ -1325,8 +1561,6 @@ try:
             c1, c2 = st.columns([1, 1])
             with c1:
                 apply_btn = st.button("✅ Appliquer", type="primary", key="apply_upload_edit")
-            with c2:
-                export_btn = st.button("⬇️ Exporter CSV", key="export_upload_edit")
 
             if apply_btn:
                 errs = _validate_editors(editor_tasks.copy(), editor_ms.copy())
@@ -1339,16 +1573,17 @@ try:
                 st.session_state.editor_inputs = editor_inputs
                 st.success("Modifications appliquées.")
 
-            if export_btn:
-                df_export = _build_df_all_from_editors(editor_tasks, editor_ms)
+            with c2:
+                df_export = _build_df_all_from_editors(
+                    st.session_state.editor_tasks, st.session_state.editor_ms
+                )
                 buffer = io.BytesIO()
                 with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
                     df_export.to_excel(writer, sheet_name="planning", index=False)
-                    editor_inputs.to_excel(writer, sheet_name="inputs", index=False)
-                    if isinstance(df_export, pd.DataFrame) and "group" in df_export:
-                        export_group_series = df_export["group"]
-                    else:
-                        export_group_series = pd.Series(dtype=str)
+                    st.session_state.editor_inputs.to_excel(writer, sheet_name="inputs", index=False)
+                    export_group_series = (
+                        df_export["group"] if "group" in df_export else pd.Series(dtype=str)
+                    )
                     export_groups = (
                         pd.Series(export_group_series)
                         .fillna("")
@@ -1367,10 +1602,11 @@ try:
                             except ValueError:
                                 color_value = raw_color
                         group_color_rows.append({"group": group_name, "color": color_value})
-                    if group_color_rows:
-                        group_colors_export = pd.DataFrame(group_color_rows)
-                    else:
-                        group_colors_export = pd.DataFrame(columns=["group", "color"])
+                    group_colors_export = (
+                        pd.DataFrame(group_color_rows)
+                        if group_color_rows
+                        else pd.DataFrame(columns=["group", "color"])
+                    )
                     group_colors_export.to_excel(writer, sheet_name="group_colors", index=False)
                     leave_zones_export = _normalize_leave_zones_dataframe(
                         st.session_state.get(
@@ -1382,10 +1618,11 @@ try:
                     holidays_export.to_excel(writer, sheet_name="jours_feries", index=False)
                 buffer.seek(0)
                 st.download_button(
-                    "⬇️ Télécharger donnees.xlsx",
+                    "⬇️ Exporter Excel (donnees.xlsx)",
                     buffer.getvalue(),
                     "donnees.xlsx",
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="download_upload_excel",
                 )
 
             df_all = _build_df_all_from_editors(st.session_state.editor_tasks, st.session_state.editor_ms)
@@ -1416,7 +1653,11 @@ try:
             key="editor_tasks_widget"
         )
 
-        st.markdown("**Jalons** (id, title, date, marker)")
+        st.markdown("**Jalons** (id, title, date, group, depends_on, marker)")
+        if "group" not in st.session_state.editor_ms:
+            st.session_state.editor_ms["group"] = ""
+        if "depends_on" not in st.session_state.editor_ms:
+            st.session_state.editor_ms["depends_on"] = ""
         editor_ms = st.data_editor(
             st.session_state.editor_ms,
             num_rows="dynamic",
@@ -1425,6 +1666,8 @@ try:
                 "id": st.column_config.TextColumn("id"),
                 "title": st.column_config.TextColumn("title", width="medium"),
                 "date": st.column_config.DateColumn("date"),
+                "group": st.column_config.TextColumn("group", width="small"),
+                "depends_on": st.column_config.TextColumn("depends_on", help="IDs séparés par des virgules"),
                 "marker": st.column_config.TextColumn("marker", help="Symbole Matplotlib (v, o, s, ^, ...)", width="small"),
             },
             key="editor_ms_widget",
@@ -1443,11 +1686,9 @@ try:
             )
 
         # Actions
-        c1, c2, c3 = st.columns([1,1,2])
+        c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
         with c1:
             apply_btn = st.button("✅ Appliquer", type="primary")
-        with c2:
-            export_btn = st.button("⬇️ Exporter CSV")
 
         # Validation & application
         if apply_btn:
@@ -1461,14 +1702,16 @@ try:
             st.session_state.editor_inputs = editor_inputs
             st.success("Modifications appliquées.")
 
-        # Exports (CSV)
-        if export_btn:
-            tasks_csv = editor_tasks.to_csv(index=False).encode("utf-8")
-            ms_csv = editor_ms.to_csv(index=False).encode("utf-8")
-            inputs_csv = editor_inputs.to_csv(index=False).encode("utf-8")
-            st.download_button("⬇️ Télécharger activities.csv", tasks_csv, "activities.csv", "text/csv")
-            st.download_button("⬇️ Télécharger milestones.csv", ms_csv, "milestones.csv", "text/csv")
-            st.download_button("⬇️ Télécharger inputs.csv", inputs_csv, "inputs.csv", "text/csv")
+        # Exports (CSV) directs en 1 clic (synchronisés avec l'état validé/affiché)
+        tasks_csv = st.session_state.editor_tasks.to_csv(index=False).encode("utf-8")
+        ms_csv = st.session_state.editor_ms.to_csv(index=False).encode("utf-8")
+        inputs_csv = st.session_state.editor_inputs.to_csv(index=False).encode("utf-8")
+        with c2:
+            st.download_button("⬇️ activities.csv", tasks_csv, "activities.csv", "text/csv", key="dl_activities_csv")
+        with c3:
+            st.download_button("⬇️ milestones.csv", ms_csv, "milestones.csv", "text/csv", key="dl_milestones_csv")
+        with c4:
+            st.download_button("⬇️ inputs.csv", inputs_csv, "inputs.csv", "text/csv", key="dl_inputs_csv")
 
         # Construire df_all / df_inputs à partir des éditeurs
         df_all = _build_df_all_from_editors(st.session_state.editor_tasks, st.session_state.editor_ms)
@@ -1481,9 +1724,6 @@ try:
             st.stop()
         df_act = parse_activities_file(uploaded_acts)
         df_ms  = parse_milestones_file(uploaded_miles)
-        # Normalize
-        df_act = df_act.rename(columns={c: c.lower() for c in df_act.columns})
-        df_ms  = df_ms.rename(columns={c: c.lower() for c in df_ms.columns})
         if "group" not in df_act: df_act["group"] = ""
         if "depends_on" not in df_act: df_act["depends_on"] = ""
         if "progress" not in df_act: df_act["progress"] = 0
@@ -1493,13 +1733,14 @@ try:
         df_act["marker"] = df_act["marker"].fillna("").astype(str)
         if "marker" not in df_ms:
             df_ms["marker"] = "v"
+        if "group" not in df_ms:
+            df_ms["group"] = ""
+        if "depends_on" not in df_ms:
+            df_ms["depends_on"] = ""
         df_ms["progress"] = 0
         df_all = pd.concat([
-            df_act[["id","title","start","end","group","milestone","progress","depends_on","marker"]],
-            df_ms[["id","title","start","end","marker","milestone"]]
-                .assign(group="", progress=0, depends_on="")[
-                    ["id","title","start","end","group","milestone","progress","depends_on","marker"]
-                ],
+            df_act[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]],
+            df_ms[["id", "title", "start", "end", "group", "milestone", "progress", "depends_on", "marker"]],
         ], ignore_index=True)
         df_inputs = parse_inputs_file(uploaded_inputs) if uploaded_inputs else pd.DataFrame(columns=["date", "label"])
         df_holidays = parse_holidays_file(uploaded_holidays) if uploaded_holidays else pd.DataFrame(columns=["date"])
@@ -1522,13 +1763,17 @@ if "df_all" not in locals():
     df_all = pd.DataFrame(columns=["id","title","start","end","group","milestone","depends_on"])
     df_inputs = pd.DataFrame(columns=["date","label"])
 
-# Parse dates and progress
-df_all["start"] = pd.to_datetime(df_all["start"]).dt.date
-df_all["end"]   = pd.to_datetime(df_all["end"]).dt.date
+# Parse dates and progress robustly
+df_all["start"] = pd.to_datetime(df_all["start"], errors="coerce").dt.date
+df_all["end"] = pd.to_datetime(df_all["end"], errors="coerce").dt.date
+if df_all[["start", "end"]].isna().any().any():
+    st.error("Certaines lignes ont des dates start/end manquantes ou invalides. Corrige ton fichier.")
+    st.stop()
 df_all["progress"] = pd.to_numeric(df_all.get("progress", 0), errors="coerce").fillna(0)
+df_all["milestone"] = _safe_int_series(df_all["milestone"], default=0) if "milestone" in df_all else 0
 df_all = df_all.sort_values("start").reset_index(drop=True)
-df_ms = df_all[(df_all.get("milestone", 0).astype(int) == 1) | (df_all["start"] == df_all["end"])].copy()
-df_tasks = df_all[~df_all.index.isin(df_ms.index)].copy()
+df_ms = df_all[df_all["milestone"] == 1].copy()
+df_tasks = df_all[df_all["milestone"] != 1].copy()
 
 df_ms["marker"] = df_ms.get("marker", "v")
 df_ms["marker"] = df_ms["marker"].replace("", "v").fillna("v").astype(str)
@@ -1546,17 +1791,26 @@ for i, g in enumerate(unique_groups):
 
 with tabs[1]:
     with expander_search("Couleurs des groupes", ["couleur", "groupe"]):
+        gc_sig = st.session_state.get("group_colors_source", "default")
         for i, g in enumerate(unique_groups):
-            color_key = f"group_color_{g}".replace(" ", "_")
+            color_key = f"group_color_{gc_sig}_{g}".replace(" ", "_")
             picked = st.color_picker(g, st.session_state.group_colors.get(g, "#000000"), key=color_key)
             st.session_state.group_colors[g] = picked
 
 group_colors = {g: st.session_state.group_colors.get(g, "gray") for g in unique_groups}
 
 if not df_inputs.empty:
-    df_inputs["date"] = pd.to_datetime(df_inputs["date"]).dt.date
+    df_inputs["date"] = pd.to_datetime(df_inputs["date"], errors="coerce").dt.date
+    bad_inputs = int(df_inputs["date"].isna().sum())
+    if bad_inputs:
+        st.warning(f"{bad_inputs} ligne(s) d'inputs ignorée(s) (date invalide).")
+        df_inputs = df_inputs.dropna(subset=["date"]).copy()
 if not df_holidays.empty:
-    df_holidays["date"] = pd.to_datetime(df_holidays["date"]).dt.date
+    df_holidays["date"] = pd.to_datetime(df_holidays["date"], errors="coerce").dt.date
+    bad_holidays = int(df_holidays["date"].isna().sum())
+    if bad_holidays:
+        st.warning(f"{bad_holidays} jour(s) férié(s) ignoré(s) (date invalide).")
+        df_holidays = df_holidays.dropna(subset=["date"]).copy()
 
 if leave_zone_enabled:
     leave_zones_df = st.session_state.get("leave_zones", pd.DataFrame())
@@ -1618,6 +1872,109 @@ if not df_tasks.empty:
 else:
     df_tasks["duration_workdays"] = pd.Series(dtype="int64")
 
+# ============================== Filtres rapides ==============================
+def _apply_planning_filters(
+    tasks_df: pd.DataFrame,
+    ms_df: pd.DataFrame,
+    selected_groups: list[str],
+    search_query: str,
+    norm_fn,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Filter tasks and milestones while keeping milestones linked to kept tasks."""
+    if not selected_groups and not search_query:
+        return tasks_df, ms_df
+
+    q_norm = norm_fn(search_query)
+    filtered_tasks = tasks_df
+    if not tasks_df.empty:
+        t_mask = pd.Series(True, index=tasks_df.index)
+        if selected_groups:
+            t_mask &= tasks_df["group"].isin(selected_groups)
+        if q_norm:
+            t_mask &= (
+                tasks_df["id"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
+                | tasks_df["title"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
+            )
+        filtered_tasks = tasks_df[t_mask].copy()
+
+    filtered_ms = ms_df
+    if not ms_df.empty:
+        kept_task_ids = set(filtered_tasks["id"].astype(str).str.strip().tolist()) if not filtered_tasks.empty else set()
+        task_dep_ids = set()
+        if not filtered_tasks.empty and "depends_on" in filtered_tasks.columns:
+            for raw in filtered_tasks["depends_on"].dropna().astype(str):
+                for tok in raw.split(","):
+                    if tok.strip():
+                        task_dep_ids.add(tok.strip())
+
+        def _is_linked_to_kept_tasks(row) -> bool:
+            mid = str(getattr(row, "id", "")).strip()
+            if mid and mid in task_dep_ids:
+                return True
+            raw_deps = getattr(row, "depends_on", "")
+            if pd.notna(raw_deps):
+                for tok in str(raw_deps).split(","):
+                    if tok.strip() in kept_task_ids:
+                        return True
+            return False
+
+        m_mask = pd.Series(True, index=ms_df.index)
+        if selected_groups:
+            in_group = (
+                ms_df["group"].isin(selected_groups)
+                if "group" in ms_df.columns
+                else pd.Series(False, index=ms_df.index)
+            )
+            linked = pd.Series(
+                [_is_linked_to_kept_tasks(r) for r in ms_df.itertuples(index=False)],
+                index=ms_df.index,
+            )
+            m_mask &= in_group | linked
+        if q_norm:
+            q_hit = (
+                ms_df["id"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
+                | ms_df["title"].astype(str).map(norm_fn).str.contains(q_norm, regex=False)
+            )
+            linked_only = pd.Series(
+                [_is_linked_to_kept_tasks(r) for r in ms_df.itertuples(index=False)],
+                index=ms_df.index,
+            )
+            m_mask &= q_hit | linked_only
+        filtered_ms = ms_df[m_mask].copy()
+
+    return filtered_tasks, filtered_ms
+
+
+ms_groups = [
+    g for g in df_ms["group"].dropna().astype(str).unique().tolist()
+    if g.strip()
+] if (not df_ms.empty and "group" in df_ms.columns) else []
+filter_groups = list(dict.fromkeys(unique_groups + ms_groups))
+
+with st.expander("🔎 Filtrer le planning", expanded=False):
+    f_col1, f_col2 = st.columns([1, 1])
+    with f_col1:
+        selected_groups = st.multiselect(
+            "Groupes",
+            options=filter_groups,
+            default=[],
+            placeholder="Tous les groupes",
+        )
+    with f_col2:
+        task_search_query = st.text_input(
+            "Rechercher (ID ou titre)",
+            value="",
+            placeholder="Ex. T2, Sprint, Specs…",
+        ).strip()
+
+if selected_groups or task_search_query:
+    df_tasks, df_ms = _apply_planning_filters(
+        df_tasks, df_ms, selected_groups, task_search_query, _norm
+    )
+    if df_tasks.empty and df_ms.empty:
+        st.warning("Aucune activité ni jalon ne correspond aux filtres sélectionnés.")
+        st.stop()
+
 # ============================== X range (robuste) ==============================
 
 def _first_date_or_none(series):
@@ -1643,9 +2000,11 @@ if df_all.empty and (df_inputs.empty if 'df_inputs' in locals() else True):
     st.warning("Aucune donnée valide chargée. Importez un CSV ou passez en mode Démo.")
     st.stop()
 
-# bornes issues des données (tâches + jalons + inputs si présents)
-data_min = _first_date_or_none(df_all["start"]) or _first_date_or_none(df_all["end"])
-data_max = _last_date_or_none(df_all["end"]) or _last_date_or_none(df_all["start"])
+# bornes issues des données filtrées (fallback sur df_all si vide)
+visible_parts = [p[["start", "end"]] for p in (df_tasks, df_ms) if not p.empty]
+df_visible_range = pd.concat(visible_parts, ignore_index=True) if visible_parts else df_all
+data_min = _first_date_or_none(df_visible_range["start"]) or _first_date_or_none(df_visible_range["end"])
+data_max = _last_date_or_none(df_visible_range["end"]) or _last_date_or_none(df_visible_range["start"])
 
 if 'df_inputs' in locals() and not df_inputs.empty:
     in_min = _first_date_or_none(df_inputs["date"])
@@ -1706,610 +2065,700 @@ x_max_num = x_max_num_raw + margin
 # ============================== Draw ==============================
 
 fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+try:
 
-# Y layout
-y_positions = range(1, len(df_tasks) + 1)
-ax.set_yticks(list(y_positions))
-ax.set_yticklabels([])
-ax.tick_params(axis='y', left=False, labelleft=False)
+    # Y layout
+    y_positions = range(1, len(df_tasks) + 1)
+    ax.set_yticks(list(y_positions))
+    ax.set_yticklabels([])
+    ax.tick_params(axis='y', left=False, labelleft=False)
 
-# Background bands
-if row_bg:
-    for i in y_positions:
-        y0 = i - row_bg_height / 2.0
-        y1 = i + row_bg_height / 2.0
-        ax.axhspan(y0, y1, xmin=0.0, xmax=1.0, alpha=row_bg_alpha, zorder=1)
+    # Background bands
+    if row_bg:
+        for i in y_positions:
+            y0 = i - row_bg_height / 2.0
+            y1 = i + row_bg_height / 2.0
+            ax.axhspan(y0, y1, xmin=0.0, xmax=1.0, alpha=row_bg_alpha, zorder=1)
 
-# Palette et couleurs de groupes
-default_color = "gray"
-legend_groups = []
-legend_other = []
+    # Palette et couleurs de groupes
+    default_color = "gray"
+    legend_groups = []
+    legend_other = []
 
-# Bars + labels
-task_positions = {}
-for i, row in enumerate(df_tasks.itertuples(index=False), start=1):
-    start_num = mdates.date2num(row.start)
-    end_num   = mdates.date2num(row.end)
-    duration_num = end_num - start_num
-    duration_days = getattr(row, "duration_workdays", None)
-    if duration_days is None or pd.isna(duration_days):
-        duration_days = business_days_between(
-            row.start,
-            row.end,
-            inclusive=inclusive_duration,
-            busdaycal=working_day_calendar,
-        )
-    duration_weeks = duration_days / 5.0 if duration_days else 0.0
-    task_positions[row.id] = (start_num, end_num, i)
-
-    progress = getattr(row, "progress", 0)
-    try:
-        progress = float(progress)
-    except Exception:
-        progress = 0.0
-    progress = max(0.0, min(progress / 100.0, 1.0))
-
-    base_color = group_colors.get(row.group, default_color)
-    # background bar tinted by group color
-    ax.barh(
-        i,
-        duration_num,
-        left=start_num,
-        height=bar_height,
-        align='center',
-        color=base_color,
-        alpha=0.3,
-        zorder=2,
-    )
-    # progress bar (full color showing advancement)
-    ax.barh(
-        i,
-        duration_num * progress,
-        left=start_num,
-        height=bar_height,
-        align='center',
-        color=base_color,
-        zorder=3,
-    )
-
-    # title above (with anti-overlap by alternating height)
-    if titles_above:
-        add_y = _px_to_data_y(ax, title_gap_px)
-        alt = (i % 2) * _px_to_data_y(ax, 6) if anti_overlap else 0.0
-        y_title = i + (row_bg_height / 2.0) + add_y + alt
-        if title_align_start:
-            x_title = start_num
-            ha_title = "left"
-        else:
-            x_title = start_num + duration_num / 2.0
-            ha_title = "center"
-        fs, _ = _fit_text_in_span(
-            ax, row.title,
-            x_center=x_title,
-            y=y_title, x_left=start_num, x_right=end_num,
-            max_font_size=title_max_fs, min_font_size=title_min_fs, padding_px=title_padding_px,
-            zorder=6, ha=ha_title, va="center", clip_on=False
-        )
-        if fs is None:
-            ax.text(
-                x_title,
-                y_title,
-                row.title,
-                va="center",
-                ha=ha_title,
-                fontsize=title_min_fs,
-                zorder=6,
-                clip_on=False,
+    # Bars + labels
+    task_positions = {}
+    for i, row in enumerate(df_tasks.itertuples(index=False), start=1):
+        start_num = mdates.date2num(row.start)
+        end_num   = mdates.date2num(row.end)
+        duration_num = end_num - start_num
+        duration_days = getattr(row, "duration_workdays", None)
+        if duration_days is None or pd.isna(duration_days):
+            duration_days = business_days_between(
+                row.start,
+                row.end,
+                inclusive=inclusive_duration,
+                busdaycal=working_day_calendar,
             )
+        duration_weeks = duration_days / 5.0 if duration_days else 0.0
+        task_positions[row.id] = (start_num, end_num, i)
 
-    # duration inside bar (unit-aware)
-    if dur_in_bar and duration_num > 0:
-        if dur_unit == "Jours":
-            dur_txt = dur_fmt.format(d=duration_days)
-        else:
-            dur_txt = dur_fmt.format(w=duration_weeks)
-        ax.text(
-            start_num + duration_num / 2.0,
+        progress = getattr(row, "progress", 0)
+        try:
+            progress = float(progress)
+        except Exception:
+            progress = 0.0
+        progress = max(0.0, min(progress / 100.0, 1.0))
+
+        base_color = group_colors.get(row.group, default_color)
+        # background bar tinted by group color
+        ax.barh(
             i,
-            dur_txt,
-            va="center",
-            ha="center",
-            fontsize=dur_font,
-            zorder=5,
-            clip_on=True,
+            duration_num,
+            left=start_num,
+            height=bar_height,
+            align='center',
+            color=base_color,
+            alpha=0.3,
+            zorder=2,
+        )
+        # progress bar (full color showing advancement)
+        ax.barh(
+            i,
+            duration_num * progress,
+            left=start_num,
+            height=bar_height,
+            align='center',
+            color=base_color,
+            zorder=3,
         )
 
-    # start/end labels + endcaps
-    if show_start_end:
-        left  = mdates.num2date(start_num).strftime("%d/%m")
-        right = mdates.num2date(end_num).strftime("%d/%m")
-        # alternate tiny vertical jitter to reduce overlaps
-        jitter = (0.15 if (anti_overlap and i % 2 == 0) else 0.0)
-        ax.text(start_num - date_label_offset, i + jitter, left,  va="center", ha="right", fontsize=9, zorder=5, clip_on=False)
-        ax.text(end_num + date_label_offset,   i - jitter, right, va="center", ha="left",  fontsize=9, zorder=5, clip_on=False)
-    if draw_endcaps:
-        ax.vlines([start_num, end_num], ymin=i - endcap_len, ymax=i + endcap_len, zorder=5)
-
-# Dependencies arrows
-if show_dependencies:
-    for row in df_tasks.itertuples(index=False):
-        deps = [d.strip() for d in getattr(row, "depends_on", "").split(",") if d.strip()]
-        if not deps:
-            continue
-        cur = task_positions.get(row.id)
-        if not cur:
-            continue
-        start_cur, end_cur, y_cur = cur
-        for dep_id in deps:
-            prev = task_positions.get(dep_id)
-            if not prev:
-                continue
-            _, end_prev, y_prev = prev
-            ax.annotate(
-                '',
-                xy=(start_cur, y_cur),
-                xytext=(end_prev, y_prev),
-                arrowprops=dict(
-                    arrowstyle=dep_arrow_style,
-                    color=dep_arrow_color,
-                    alpha=dep_arrow_alpha,
-                    lw=dep_arrow_lw,
-                    connectionstyle=dep_connstyle,
-                    mutation_scale=dep_arrow_ms,
-                ),
-                zorder=3,
-            )
-
-# Légende des groupes
-for g, c in group_colors.items():
-    legend_groups.append(Line2D([0], [0], color=c, linewidth=6, label=g))
-
-# Milestones at y=0
-palette = plt.get_cmap("tab10").colors
-blended = transforms.blended_transform_factory(ax.transData, ax.transAxes)
-
-for k, row in enumerate(df_ms.itertuples(index=False)):
-    x_ms = mdates.date2num(row.start)
-    # alternating vertical offset (axes fraction)
-    extra = (ms_alt_extra if (anti_overlap and k % 2 == 1) else 0.0)
-    y_af = ms_offset + extra
-
-    # vline
-    if milestones_vlines:
-        ax.axvline(x=x_ms, linestyle=":", alpha=0.3, zorder=3)
-    if ms_vline_titles:
-        if ms_title_mode == "vline":
-            if ms_vline_title_pos == "Au-dessus":
-                y_text = 1 + ms_vline_title_offset
-                va = "bottom"
-            elif ms_vline_title_pos == "En dessous":
-                y_text = -ms_vline_title_offset
-                va = "top"
+        # title above (with anti-overlap by alternating height)
+        if titles_above:
+            add_y = _px_to_data_y(ax, title_gap_px)
+            alt = (i % 2) * _px_to_data_y(ax, 6) if anti_overlap else 0.0
+            y_title = i + (row_bg_height / 2.0) + add_y + alt
+            if title_align_start:
+                x_title = start_num
+                ha_title = "left"
             else:
-                y_text = ms_vline_title_y
-                va = "center"
-
-            ax.text(
-                x_ms,
-                y_text,
-                row.title,
-                rotation=90,
-                ha="center",
-                va=va,
-                rotation_mode="anchor",  # pour ancrer le début du texte
-                alpha=ms_vline_title_alpha,
-                transform=blended,
-                zorder=3,
-                clip_on=False,
+                x_title = start_num + duration_num / 2.0
+                ha_title = "center"
+            fs, _ = _fit_text_in_span(
+                ax, row.title,
+                x_center=x_title,
+                y=y_title, x_left=start_num, x_right=end_num,
+                max_font_size=title_max_fs, min_font_size=title_min_fs, padding_px=title_padding_px,
+                zorder=6, ha=ha_title, va="center", clip_on=False
             )
-        else:
+            if fs is None:
+                ax.text(
+                    x_title,
+                    y_title,
+                    row.title,
+                    va="center",
+                    ha=ha_title,
+                    fontsize=title_min_fs,
+                    zorder=6,
+                    clip_on=False,
+                )
+
+        # duration inside bar (unit-aware)
+        if dur_in_bar and duration_num > 0:
+            dur_txt = _safe_format_duration(dur_fmt, dur_unit, duration_days, duration_weeks)
             ax.text(
-                x_ms + ms_inline_title_dx,
-                y_af + ms_inline_title_dy,
-                row.title,
-                rotation=90,
-                rotation_mode="anchor",
-                ha="left",
+                start_num + duration_num / 2.0,
+                i,
+                dur_txt,
                 va="center",
-                alpha=ms_vline_title_alpha,
-                transform=blended,
-                zorder=7,
-                clip_on=False,
+                ha="center",
+                fontsize=dur_font,
+                zorder=5,
+                clip_on=True,
             )
-    color = palette[k % len(palette)]
-    marker = getattr(row, "marker", "v")
-    ax.plot(
-        [x_ms],
-        [y_af],
-        marker=marker,
-        markersize=ms_markersize,
-        markerfacecolor=color,
-        markeredgecolor=color,
-        transform=blended,
-        zorder=7,
-    )
-    if show_ms_dates:
-        txt = mdates.num2date(x_ms).strftime(ms_date_fmt)
-        gap = ms_date_offset
-        if ms_date_pos == "Opposé à la flèche":
-            y_txt = y_af + gap
-            va = "bottom"
-        else:
-            y_txt = y_af - gap
-            va = "top"
 
-        ax.text(
-            x_ms,
-            y_txt,
-            txt,
-            rotation=90,
-            va=va,
-            ha="center",
-            fontsize=9,
-            transform=blended,
-            zorder=7,
-            clip_on=False,
-        )
+        # start/end labels + endcaps
+        if show_start_end:
+            left  = mdates.num2date(start_num).strftime("%d/%m")
+            right = mdates.num2date(end_num).strftime("%d/%m")
+            # alternate tiny vertical jitter to reduce overlaps
+            jitter = (0.15 if (anti_overlap and i % 2 == 0) else 0.0)
+            ax.text(start_num - date_label_offset, i + jitter, left,  va="center", ha="right", fontsize=9, zorder=5, clip_on=False)
+            ax.text(end_num + date_label_offset,   i - jitter, right, va="center", ha="left",  fontsize=9, zorder=5, clip_on=False)
+        if draw_endcaps:
+            ax.vlines([start_num, end_num], ymin=i - endcap_len, ymax=i + endcap_len, zorder=5)
 
-    legend_other.append(
-        Line2D(
-            [0],
-            [0],
+    # Légende des groupes
+    for g, c in group_colors.items():
+        legend_groups.append(Line2D([0], [0], color=c, linewidth=6, label=g))
+
+    # Milestones at y=0
+    palette = plt.get_cmap("tab10").colors
+    blended = transforms.blended_transform_factory(ax.transData, ax.transAxes)
+    milestone_positions = {}
+
+    for k, row in enumerate(df_ms.itertuples(index=False)):
+        x_ms = mdates.date2num(row.start)
+        # alternating vertical offset (axes fraction)
+        extra = (ms_alt_extra if (anti_overlap and k % 2 == 1) else 0.0)
+        y_af = ms_offset + extra
+        milestone_positions[row.id] = (x_ms, y_af)
+
+        # vline
+        if milestones_vlines:
+            ax.axvline(x=x_ms, linestyle=":", alpha=0.3, zorder=3)
+        if ms_vline_titles:
+            if ms_title_mode == "vline":
+                if ms_vline_title_pos == "Au-dessus":
+                    y_text = 1 + ms_vline_title_offset
+                    va = "bottom"
+                elif ms_vline_title_pos == "En dessous":
+                    y_text = -ms_vline_title_offset
+                    va = "top"
+                else:
+                    y_text = ms_vline_title_y
+                    va = "center"
+
+                ax.text(
+                    x_ms,
+                    y_text,
+                    row.title,
+                    rotation=90,
+                    ha="center",
+                    va=va,
+                    rotation_mode="anchor",  # pour ancrer le début du texte
+                    alpha=ms_vline_title_alpha,
+                    transform=blended,
+                    zorder=3,
+                    clip_on=False,
+                )
+            else:
+                ax.text(
+                    x_ms + ms_inline_title_dx,
+                    y_af + ms_inline_title_dy,
+                    row.title,
+                    rotation=90,
+                    rotation_mode="anchor",
+                    ha="left",
+                    va="center",
+                    alpha=ms_vline_title_alpha,
+                    transform=blended,
+                    zorder=7,
+                    clip_on=False,
+                )
+        color = palette[_stable_color_index(getattr(row, "id", ""), getattr(row, "title", ""), len(palette))]
+        marker = _safe_marker(getattr(row, "marker", "v"))
+        ax.plot(
+            [x_ms],
+            [y_af],
             marker=marker,
-            linestyle="None",
             markersize=ms_markersize,
             markerfacecolor=color,
             markeredgecolor=color,
-            label=row.title,
+            transform=blended,
+            zorder=7,
         )
-    )
+        if show_ms_dates:
+            txt = _safe_strftime(mdates.num2date(x_ms), ms_date_fmt, "%d/%m")
+            clearance_pts = (ms_markersize / 2.0) + 5.0 + (ms_date_offset * 120.0)
+            if ms_date_pos == "Opposé à la flèche":
+                offset_pts = clearance_pts
+                va = "bottom"
+            else:
+                offset_pts = -clearance_pts
+                va = "top"
 
-# Inputs (arrows for inputs)
-if show_inputs and not df_inputs.empty:
-    for k, row in enumerate(df_inputs.itertuples(index=False)):
-        x_d = mdates.date2num(row.date)
-        extra = inputs_alt_extra if (anti_overlap and k % 2 == 1) else 0.0
-        if inputs_position == "Haut (flèches descendantes)":
-            y_base = len(df_tasks) + inputs_top_margin
-            y0 = y_base + extra
-            y1 = y0 - input_arrow_len
-            va_lab = "top"
-            date_sign = -1.0
+            ax.annotate(
+                txt,
+                xy=(x_ms, y_af),
+                xycoords=blended,
+                xytext=(0, offset_pts),
+                textcoords="offset points",
+                rotation=90,
+                va=va,
+                ha="center",
+                fontsize=9,
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=1.0),
+                zorder=9,
+                clip_on=True,
+            )
+
+        legend_other.append(
+            Line2D(
+                [0],
+                [0],
+                marker=marker,
+                linestyle="None",
+                markersize=ms_markersize,
+                markerfacecolor=color,
+                markeredgecolor=color,
+                label=row.title,
+            )
+        )
+
+    # Dependencies arrows (tâches <-> tâches, tâches <-> jalons, jalons <-> jalons)
+    if show_dependencies:
+        node_endpoints = {}
+        for node_id, (s_num, e_num, y_idx) in task_positions.items():
+            node_endpoints[node_id] = {
+                "start": (s_num, y_idx),
+                "end": (e_num, y_idx),
+                "coords": ax.transData,
+            }
+        for node_id, (x_ms, y_af) in milestone_positions.items():
+            node_endpoints[node_id] = {
+                "start": (x_ms, y_af),
+                "end": (x_ms, y_af),
+                "coords": blended,
+            }
+        for row in pd.concat([df_tasks, df_ms], ignore_index=True).itertuples(index=False):
+            raw_deps = getattr(row, "depends_on", "")
+            if pd.isna(raw_deps):
+                continue
+            deps = [d.strip() for d in str(raw_deps).split(",") if d.strip()]
+            if not deps:
+                continue
+            cur = node_endpoints.get(row.id)
+            if not cur:
+                continue
+            for dep_id in deps:
+                prev = node_endpoints.get(dep_id)
+                if not prev:
+                    continue
+                ax.annotate(
+                    "",
+                    xy=cur["start"],
+                    xycoords=cur["coords"],
+                    xytext=prev["end"],
+                    textcoords=prev["coords"],
+                    annotation_clip=True,
+                    arrowprops=dict(
+                        arrowstyle=dep_arrow_style,
+                        color=dep_arrow_color,
+                        alpha=dep_arrow_alpha,
+                        lw=dep_arrow_lw,
+                        connectionstyle=dep_connstyle,
+                        mutation_scale=dep_arrow_ms,
+                    ),
+                    zorder=3,
+                )
+
+    # Inputs (arrows for inputs in a dedicated band above/below tasks)
+    input_top_band_max = None
+    input_bottom_band_min = None
+    if show_inputs and not df_inputs.empty:
+        y_tasks_top = len(df_tasks) + max(row_bg_height / 2.0, bar_height / 2.0) + (0.45 if titles_above else 0.15)
+        y_tasks_bottom = 0.0
+        for k, row in enumerate(df_inputs.itertuples(index=False)):
+            x_d = mdates.date2num(row.date)
+            extra = inputs_alt_extra if (anti_overlap and k % 2 == 1) else 0.0
+            if inputs_position == "Haut (flèches descendantes)":
+                y1 = y_tasks_top + max(0.15, inputs_top_margin * 0.25) + extra
+                y0 = y1 + input_arrow_len
+                va_lab = "bottom"
+                date_sign = 1.0
+                input_top_band_max = y0 if input_top_band_max is None else max(input_top_band_max, y0)
+            else:
+                y1 = y_tasks_bottom - max(0.25, inputs_bottom_margin * 0.35) - extra
+                y0 = y1 - input_arrow_len
+                va_lab = "top"
+                date_sign = -1.0
+                input_bottom_band_min = y0 if input_bottom_band_min is None else min(input_bottom_band_min, y0)
+
+            ax.annotate(
+                "",
+                xy=(x_d, y1),
+                xytext=(x_d, y0),
+                xycoords="data",
+                textcoords="data",
+                arrowprops=dict(arrowstyle='-|>', lw=1.5),
+                zorder=6,
+            )
+            x_label = x_d - (input_lr_offset if (input_title_date_split and not input_titles_in_legend) else 0.0)
+            x_date = x_d + (input_lr_offset if input_title_date_split else 0.0)
+
+            if input_titles_in_legend:
+                marker = "v" if inputs_position == "Haut (flèches descendantes)" else "^"
+                legend_other.append(Line2D([0],[0], marker=marker, linestyle="None",
+                                            markersize=ms_markersize,
+                                            markerfacecolor="black", markeredgecolor="black",
+                                            label=row.label))
+            else:
+                ax.text(
+                    x_label,
+                    y0 + date_sign * 0.12,
+                    row.label,
+                    rotation=90,
+                    va=va_lab,
+                    ha="center",
+                    fontsize=9,
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=1.2),
+                    zorder=8,
+                    clip_on=False,
+                )
+
+            if show_input_dates:
+                txt = _safe_strftime(mdates.num2date(x_d), input_date_fmt, "%d/%m")
+                ax.text(
+                    x_date,
+                    y0 + date_sign * (0.12 + input_date_offset),
+                    txt,
+                    rotation=input_date_rot,
+                    va=va_lab,
+                    ha="center",
+                    fontsize=9,
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=1.0),
+                    zorder=8,
+                    clip_on=False,
+                )
+
+    # Create separate legends for milestones/other markers and activity groups
+    if legend_other or legend_groups:
+        legend_spacing = 0.02
+        if legend_loc == "outside right":
+            x_anchor = 1.02
+            if legend_other:
+                legend_jalons = ax.legend(
+                    handles=legend_other,
+                    ncol=1,
+                    loc="upper left",
+                    bbox_to_anchor=(x_anchor, 1.0),
+                    frameon=False,
+                )
+                ax.add_artist(legend_jalons)
+                fig.canvas.draw()
+                bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
+                width = ax.transAxes.inverted().transform_bbox(bbox).width
+                x_anchor += width + legend_spacing
+            if legend_groups:
+                legend_activites = ax.legend(
+                    handles=legend_groups,
+                    ncol=1,
+                    loc="upper left",
+                    bbox_to_anchor=(x_anchor, 1.0),
+                    frameon=False,
+                )
+        elif legend_loc == "outside left":
+            x_anchor = -0.02
+            if legend_other:
+                legend_jalons = ax.legend(
+                    handles=legend_other,
+                    ncol=1,
+                    loc="upper right",
+                    bbox_to_anchor=(x_anchor, 1.0),
+                    frameon=False,
+                )
+                fig.canvas.draw()
+                bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
+                width = ax.transAxes.inverted().transform_bbox(bbox).width
+                legend_jalons.set_bbox_to_anchor((x_anchor - width - legend_spacing, 1.0))
+                ax.add_artist(legend_jalons)
+            if legend_groups:
+                legend_activites = ax.legend(
+                    handles=legend_groups,
+                    ncol=1,
+                    loc="upper right",
+                    bbox_to_anchor=(x_anchor, 1.0),
+                    frameon=False,
+                )
+        elif legend_loc == "outside bottom":
+            y_anchor = -0.02
+            x_anchor = 0.5
+            if legend_other:
+                legend_jalons = ax.legend(
+                    handles=legend_other,
+                    ncol=1,
+                    loc="upper center",
+                    bbox_to_anchor=(x_anchor, y_anchor),
+                    frameon=False,
+                )
+                ax.add_artist(legend_jalons)
+                fig.canvas.draw()
+                bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
+                width = ax.transAxes.inverted().transform_bbox(bbox).width
+                legend_jalons.set_bbox_to_anchor((x_anchor - width / 2 - legend_spacing / 2, y_anchor))
+                x_anchor = x_anchor + width / 2 + legend_spacing / 2
+            if legend_groups:
+                legend_activites = ax.legend(
+                    handles=legend_groups,
+                    ncol=1,
+                    loc="upper center",
+                    bbox_to_anchor=(x_anchor, y_anchor),
+                    frameon=False,
+                )
+        elif legend_loc == "outside top":
+            y_anchor = 1.02
+            x_anchor = 0.5
+            if legend_other:
+                legend_jalons = ax.legend(
+                    handles=legend_other,
+                    ncol=1,
+                    loc="lower center",
+                    bbox_to_anchor=(x_anchor, y_anchor),
+                    frameon=False,
+                )
+                ax.add_artist(legend_jalons)
+                fig.canvas.draw()
+                bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
+                width = ax.transAxes.inverted().transform_bbox(bbox).width
+                legend_jalons.set_bbox_to_anchor((x_anchor - width / 2 - legend_spacing / 2, y_anchor))
+                x_anchor = x_anchor + width / 2 + legend_spacing / 2
+            if legend_groups:
+                legend_activites = ax.legend(
+                    handles=legend_groups,
+                    ncol=1,
+                    loc="lower center",
+                    bbox_to_anchor=(x_anchor, y_anchor),
+                    frameon=False,
+                )
         else:
-            y_base = -inputs_bottom_margin
-            y0 = y_base - extra
-            y1 = y0 + input_arrow_len
-            va_lab = "bottom"
-            date_sign = 1.0
+            y_anchor = 1.0 if "upper" in legend_loc else (0.0 if "lower" in legend_loc else 0.5)
+            if legend_other:
+                legend_jalons = ax.legend(
+                    handles=legend_other,
+                    ncol=1,
+                    loc=legend_loc,
+                    bbox_to_anchor=(-0.1, y_anchor),
+                    frameon=False,
+                )
+                ax.add_artist(legend_jalons)
+                fig.canvas.draw()
+                bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
+                width = ax.transAxes.inverted().transform_bbox(bbox).width
+                legend_jalons.set_bbox_to_anchor((-0.1 - width - legend_spacing, y_anchor))
+            if legend_groups:
+                legend_activites = ax.legend(
+                    handles=legend_groups,
+                    ncol=1,
+                    loc=legend_loc,
+                    bbox_to_anchor=(0.1, y_anchor),
+                    frameon=False,
+                )
 
+    # X axis limits and ticks
+    ax.set_xlim(x_min_num, x_max_num)
+    if highlight_weekends or not df_holidays.empty:
+        holidays = set(df_holidays["date"]) if not df_holidays.empty else set()
+        for day_num in range(math.floor(x_min_num), math.ceil(x_max_num)):
+            day = mdates.num2date(day_num).date()
+            if (highlight_weekends and day.weekday() in {5, 6}) or (day in holidays):
+                ax.axvspan(day_num, day_num + 1, color='0.9', zorder=1)
+    if leave_zones:
+        blended_zone = transforms.blended_transform_factory(ax.transData, ax.transAxes)
+        for zone in leave_zones:
+            zone_start_num = mdates.date2num(zone["start"])
+            zone_end_num = mdates.date2num(zone["end"] + timedelta(days=1))
+            if zone_start_num > zone_end_num:
+                zone_start_num, zone_end_num = zone_end_num, zone_start_num
+            zone_patch = ax.axvspan(
+                zone_start_num,
+                zone_end_num,
+                facecolor=leave_zone_color,
+                edgecolor=leave_zone_edge_color,
+                alpha=leave_zone_alpha,
+                hatch=leave_zone_hatch,
+                linewidth=1.0,
+                zorder=1.4,
+            )
+            label_text = zone.get("label", "Congés")
+            if label_text:
+                ax.text(
+                    zone_start_num + (zone_end_num - zone_start_num) / 2.0,
+                    leave_zone_label_y,
+                    label_text,
+                    ha="center",
+                    va="center",
+                    color=leave_zone_label_color,
+                    fontsize=12,
+                    transform=blended_zone,
+                    zorder=zone_patch.get_zorder() + 0.1,
+                    clip_on=False,
+                )
+    if show_today_line:
+        today_num = mdates.date2num(today_line_date)
+        if x_min_num <= today_num <= x_max_num:
+            ax.axvline(today_num, color=today_line_color, linestyle='--', alpha=0.65, linewidth=1.5, zorder=2)
+            if today_line_label.strip():
+                blended_today = transforms.blended_transform_factory(ax.transData, ax.transAxes)
+                ax.text(
+                    today_num,
+                    1.005,
+                    today_line_label.strip(),
+                    color=today_line_color,
+                    fontsize=8,
+                    ha="center",
+                    va="bottom",
+                    transform=blended_today,
+                    clip_on=True,
+                    zorder=8,
+                )
+        else:
+            st.sidebar.caption(
+                f"ℹ️ Ligne de statut ({today_line_date.strftime('%d/%m/%Y')}) hors de la plage affichée."
+            )
+    y_min, y_max = -0.5, max(2.0, len(df_tasks) + inputs_top_margin + 0.8)
+    if show_inputs and not df_inputs.empty:
+        max_lbl_len = max((len(str(v)) for v in df_inputs["label"].tolist()), default=0) if not input_titles_in_legend else 0
+        # Reserve enough vertical units for 90°-rotated input labels without colliding with tasks or top axis
+        label_headroom = min(4.5, max(1.8, max_lbl_len * 0.22)) if max_lbl_len > 0 else 0.4
+        if inputs_position == "Haut (flèches descendantes)" and input_top_band_max is not None:
+            y_needed = input_top_band_max + 0.15 + label_headroom
+            if show_input_dates:
+                y_needed += input_date_offset
+            y_max = max(y_max, y_needed)
+        elif input_bottom_band_min is not None:
+            y_needed = input_bottom_band_min - 0.15 - label_headroom
+            if show_input_dates:
+                y_needed -= input_date_offset
+            y_min = min(y_min, y_needed)
+    ax.set_ylim(y_min, y_max)
+    ax.xaxis_date()
+    if unit == "Jours":
+        ax.xaxis.set_major_locator(mdates.DayLocator(interval=int(x_tick_step)))
+    else:
+        # step in weeks
+        ax.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO, interval=int(x_tick_step)))
+    ax.xaxis.set_major_formatter(_safe_date_formatter(date_fmt))
+    if top_axis != "Aucune":
+        sec_ax = ax.secondary_xaxis('top')
+        sec_ax.set_xlim(x_min_num, x_max_num)
+        if top_axis == "Mois":
+            sec_ax.xaxis.set_major_locator(mdates.MonthLocator())
+            sec_ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+        else:
+            sec_ax.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
+            sec_ax.xaxis.set_major_formatter(mdates.DateFormatter("%W"))
+    plt.setp(ax.get_xticklabels(), rotation=rot, ha="right")
+
+    # Grid
+    if show_grid:
+        ax.grid(True, axis=grid_axis, linestyle=":", alpha=0.6)
+
+    # Remove frame
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+    # X-axis arrow (bottom)
+    if show_ax_arrow:
         ax.annotate(
-            "",
-            xy=(x_d, y1),
-            xytext=(x_d, y0),
-            xycoords="data",
-            textcoords="data",
-            arrowprops=dict(arrowstyle='-|>', lw=1.5),
+            '',
+            xy=(x_max_num, 0.0), xycoords=('data', 'axes fraction'),
+            xytext=(x_min_num, 0.0), textcoords=('data', 'axes fraction'),
+            arrowprops=dict(
+                arrowstyle='-|>',
+                color=ax_arrow_color,
+                lw=ax_arrow_lw,
+                shrinkA=0,
+                shrinkB=0,
+                mutation_scale=ax_arrow_scale,
+            ),
             zorder=6,
         )
-        x_label = x_d - (input_lr_offset if (input_title_date_split and not input_titles_in_legend) else 0.0)
-        x_date = x_d + (input_lr_offset if input_title_date_split else 0.0)
 
-        if input_titles_in_legend:
-            marker = "v" if inputs_position == "Haut (flèches descendantes)" else "^"
-            legend_other.append(Line2D([0],[0], marker=marker, linestyle="None",
-                                        markersize=ms_markersize,
-                                        markerfacecolor="black", markeredgecolor="black",
-                                        label=row.label))
-        else:
-            ax.text(
-                x_label,
-                y1 + date_sign * 0.05,
-                row.label,
-                rotation=90,
-                va=va_lab,
-                ha="center",
-                fontsize=9,
-                zorder=6,
-                clip_on=False,
-            )
-
-        if show_input_dates:
-            txt = mdates.num2date(x_d).strftime(input_date_fmt)
-            ax.text(
-                x_date,
-                y1 + date_sign * input_date_offset,
-                txt,
-                rotation=input_date_rot,
-                va=va_lab,
-                ha="center",
-                fontsize=9,
-                zorder=6,
-                clip_on=False,
-            )
-
-# Create separate legends for milestones/other markers and activity groups
-if legend_other or legend_groups:
-    legend_spacing = 0.02
-    if legend_loc == "outside right":
-        x_anchor = 1.02
-        if legend_other:
-            legend_jalons = ax.legend(
-                handles=legend_other,
-                ncol=1,
-                loc="upper left",
-                bbox_to_anchor=(x_anchor, 1.0),
-                frameon=False,
-            )
-            ax.add_artist(legend_jalons)
-            fig.canvas.draw()
-            bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
-            width = ax.transAxes.inverted().transform_bbox(bbox).width
-            x_anchor += width + legend_spacing
-        if legend_groups:
-            legend_activites = ax.legend(
-                handles=legend_groups,
-                ncol=1,
-                loc="upper left",
-                bbox_to_anchor=(x_anchor, 1.0),
-                frameon=False,
-            )
-    elif legend_loc == "outside left":
-        x_anchor = -0.02
-        if legend_other:
-            legend_jalons = ax.legend(
-                handles=legend_other,
-                ncol=1,
-                loc="upper right",
-                bbox_to_anchor=(x_anchor, 1.0),
-                frameon=False,
-            )
-            fig.canvas.draw()
-            bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
-            width = ax.transAxes.inverted().transform_bbox(bbox).width
-            legend_jalons.set_bbox_to_anchor((x_anchor - width - legend_spacing, 1.0))
-            ax.add_artist(legend_jalons)
-        if legend_groups:
-            legend_activites = ax.legend(
-                handles=legend_groups,
-                ncol=1,
-                loc="upper right",
-                bbox_to_anchor=(x_anchor, 1.0),
-                frameon=False,
-            )
-    elif legend_loc == "outside bottom":
-        y_anchor = -0.02
-        x_anchor = 0.5
-        if legend_other:
-            legend_jalons = ax.legend(
-                handles=legend_other,
-                ncol=1,
-                loc="upper center",
-                bbox_to_anchor=(x_anchor, y_anchor),
-                frameon=False,
-            )
-            ax.add_artist(legend_jalons)
-            fig.canvas.draw()
-            bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
-            width = ax.transAxes.inverted().transform_bbox(bbox).width
-            legend_jalons.set_bbox_to_anchor((x_anchor - width / 2 - legend_spacing / 2, y_anchor))
-            x_anchor = x_anchor + width / 2 + legend_spacing / 2
-        if legend_groups:
-            legend_activites = ax.legend(
-                handles=legend_groups,
-                ncol=1,
-                loc="upper center",
-                bbox_to_anchor=(x_anchor, y_anchor),
-                frameon=False,
-            )
-    elif legend_loc == "outside top":
-        y_anchor = 1.02
-        x_anchor = 0.5
-        if legend_other:
-            legend_jalons = ax.legend(
-                handles=legend_other,
-                ncol=1,
-                loc="lower center",
-                bbox_to_anchor=(x_anchor, y_anchor),
-                frameon=False,
-            )
-            ax.add_artist(legend_jalons)
-            fig.canvas.draw()
-            bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
-            width = ax.transAxes.inverted().transform_bbox(bbox).width
-            legend_jalons.set_bbox_to_anchor((x_anchor - width / 2 - legend_spacing / 2, y_anchor))
-            x_anchor = x_anchor + width / 2 + legend_spacing / 2
-        if legend_groups:
-            legend_activites = ax.legend(
-                handles=legend_groups,
-                ncol=1,
-                loc="lower center",
-                bbox_to_anchor=(x_anchor, y_anchor),
-                frameon=False,
-            )
-    else:
-        y_anchor = 1.0 if "upper" in legend_loc else (0.0 if "lower" in legend_loc else 0.5)
-        if legend_other:
-            legend_jalons = ax.legend(
-                handles=legend_other,
-                ncol=1,
-                loc=legend_loc,
-                bbox_to_anchor=(-0.1, y_anchor),
-                frameon=False,
-            )
-            ax.add_artist(legend_jalons)
-            fig.canvas.draw()
-            bbox = legend_jalons.get_window_extent(renderer=fig.canvas.get_renderer())
-            width = ax.transAxes.inverted().transform_bbox(bbox).width
-            legend_jalons.set_bbox_to_anchor((-0.1 - width - legend_spacing, y_anchor))
-        if legend_groups:
-            legend_activites = ax.legend(
-                handles=legend_groups,
-                ncol=1,
-                loc=legend_loc,
-                bbox_to_anchor=(0.1, y_anchor),
-                frameon=False,
-            )
-
-# X axis limits and ticks
-ax.set_xlim(x_min_num, x_max_num)
-if highlight_weekends or not df_holidays.empty:
-    holidays = set(df_holidays["date"]) if not df_holidays.empty else set()
-    for day_num in range(math.floor(x_min_num), math.ceil(x_max_num)):
-        day = mdates.num2date(day_num).date()
-        if (highlight_weekends and day.weekday() in {5, 6}) or (day in holidays):
-            ax.axvspan(day_num, day_num + 1, color='0.9', zorder=1)
-if leave_zones:
-    blended_zone = transforms.blended_transform_factory(ax.transData, ax.transAxes)
-    for zone in leave_zones:
-        zone_start_num = mdates.date2num(zone["start"])
-        zone_end_num = mdates.date2num(zone["end"] + timedelta(days=1))
-        if zone_start_num > zone_end_num:
-            zone_start_num, zone_end_num = zone_end_num, zone_start_num
-        zone_patch = ax.axvspan(
-            zone_start_num,
-            zone_end_num,
-            facecolor=leave_zone_color,
-            edgecolor=leave_zone_edge_color,
-            alpha=leave_zone_alpha,
-            hatch=leave_zone_hatch,
-            linewidth=1.0,
-            zorder=1.4,
-        )
-        label_text = zone.get("label", "Congés")
-        if label_text:
-            ax.text(
-                zone_start_num + (zone_end_num - zone_start_num) / 2.0,
-                leave_zone_label_y,
-                label_text,
-                ha="center",
-                va="center",
-                color=leave_zone_label_color,
-                fontsize=12,
-                transform=blended_zone,
-                zorder=zone_patch.get_zorder() + 0.1,
-                clip_on=False,
-            )
-if show_today_line:
-    today_num = mdates.date2num(pd.Timestamp.today().date())
-    ax.axvline(today_num, color='red', linestyle='--', alpha=0.5, zorder=1)
-y_min, y_max = -0.5, max(2.0, len(df_tasks) + inputs_top_margin + 0.8)
-if show_inputs and not df_inputs.empty:
-    if inputs_position == "Haut (flèches descendantes)":
-        y_needed = len(df_tasks) + inputs_top_margin + input_arrow_len + inputs_alt_extra
-        if show_input_dates:
-            y_needed += input_date_offset
-        y_max = max(y_max, y_needed + 0.5)
-    else:
-        y_needed = -inputs_bottom_margin - input_arrow_len - inputs_alt_extra
-        if show_input_dates:
-            y_needed -= input_date_offset
-        y_min = min(y_min, y_needed - 0.5)
-ax.set_ylim(y_min, y_max)
-ax.xaxis_date()
-if unit == "Jours":
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=int(x_tick_step)))
-else:
-    # step in weeks
-    ax.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO, interval=int(x_tick_step)))
-ax.xaxis.set_major_formatter(mdates.DateFormatter(date_fmt))
-if top_axis != "Aucune":
-    sec_ax = ax.secondary_xaxis('top')
-    sec_ax.set_xlim(x_min_num, x_max_num)
-    if top_axis == "Mois":
-        sec_ax.xaxis.set_major_locator(mdates.MonthLocator())
-        sec_ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
-    else:
-        sec_ax.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
-        sec_ax.xaxis.set_major_formatter(mdates.DateFormatter("%W"))
-plt.setp(ax.get_xticklabels(), rotation=rot, ha="right")
-
-# Grid
-if show_grid:
-    ax.grid(True, axis=grid_axis, linestyle=":", alpha=0.6)
-
-# Remove frame
-for sp in ax.spines.values():
-    sp.set_visible(False)
-
-# X-axis arrow (bottom)
-if show_ax_arrow:
-    ax.annotate(
-        '',
-        xy=(x_max_num, 0.0), xycoords=('data', 'axes fraction'),
-        xytext=(x_min_num, 0.0), textcoords=('data', 'axes fraction'),
-        arrowprops=dict(
-            arrowstyle='-|>',
-            color=ax_arrow_color,
-            lw=ax_arrow_lw,
-            shrinkA=0,
-            shrinkB=0,
-            mutation_scale=ax_arrow_scale,
-        ),
-        zorder=6,
-    )
-
-ax.set_xlabel("")
-ax.set_ylabel("")
-title_pad = 12 if planning_title_show_today else 6
-ax.set_title(
-    planning_title,
-    fontsize=planning_title_size,
-    color=planning_title_color,
-    pad=title_pad,
-)
-
-if planning_title_show_today:
-    today_label = datetime.now().strftime(planning_title_date_format)
-    ax.text(
-        0.5,
-        1.02,
-        today_label,
-        transform=ax.transAxes,
-        ha="center",
-        va="bottom",
-        fontsize=planning_title_subtitle_size,
+    ax.set_xlabel("")
+    ax.set_ylabel("")
+    title_pad = (28 if top_axis != "Aucune" else 14) + (12 if planning_title_show_today else 0)
+    ax.set_title(
+        planning_title,
+        fontsize=planning_title_size,
         color=planning_title_color,
-        fontstyle="italic",
+        pad=title_pad,
     )
 
-st.pyplot(fig, use_container_width=True)
-
-if show_assumptions_note:
-    note = assumptions_note_text.strip()
-    if note:
-        note_lines = [escape(line) for line in note.splitlines() if line.strip()]
-        if note_lines:
-            note_html = "<br>".join(note_lines)
-            st.markdown(
-                (
-                    "<div style='font-size:0.85rem; color:#444; margin-top:0.5rem;'>"
-                    "<strong>Hypothèses du planning :</strong><br>"
-                    f"{note_html}"
-                    "</div>"
-                ),
-                unsafe_allow_html=True,
-            )
-
-if not df_tasks.empty and "duration_workdays" in df_tasks.columns:
-    with st.expander("📋 Durées des activités (jours travaillés)"):
-        duration_table = df_tasks[["id", "title", "start", "end", "duration_workdays"]].copy()
-        duration_table = duration_table.rename(
-            columns={"id": "ID", "title": "Titre", "start": "Début", "end": "Fin", "duration_workdays": "Durée (jours travaillés)"}
+    if planning_title_show_today:
+        today_label = _safe_strftime(datetime.now(), planning_title_date_format, "%d/%m/%Y")
+        ax.text(
+            0.5,
+            1.02,
+            today_label,
+            transform=ax.transAxes,
+            ha="center",
+            va="bottom",
+            fontsize=planning_title_subtitle_size,
+            color=planning_title_color,
+            fontstyle="italic",
         )
-        st.dataframe(duration_table, hide_index=True, use_container_width=True)
 
-# ============================== Download PNG ==============================
+    kpis = _compute_kpi_metrics(
+        df_tasks,
+        df_ms,
+        leave_zones,
+        inclusive_duration=inclusive_duration,
+        busdaycal=working_day_calendar,
+    )
+    kpi_cols = st.columns([0.7, 0.6, 0.85, 1.9, 0.85, 1.0])
+    kpi_cols[0].metric("Activités", kpis["n_tasks"])
+    kpi_cols[1].metric("Jalons", kpis["n_ms"])
+    kpi_cols[2].metric("Congés actifs", kpis["n_leaves"])
+    kpi_cols[3].metric(kpis["period_label"], kpis["period_str"])
+    kpi_cols[4].metric("Durée ouvrée", f"{kpis['total_workdays']} j")
+    kpi_cols[5].metric("Avancement moy.", f"{kpis['weighted_progress']:.0f} %")
 
-buf = io.BytesIO()
-fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")
+    st.pyplot(fig, use_container_width=True)
+
+    if show_assumptions_note:
+        note = assumptions_note_text.strip()
+        if note:
+            note_lines = [escape(line) for line in note.splitlines() if line.strip()]
+            if note_lines:
+                note_html = "<br>".join(note_lines)
+                st.markdown(
+                    (
+                        "<div style='font-size:0.85rem; color:inherit; opacity:0.85; margin-top:0.5rem;'>"
+                        "<strong>Hypothèses du planning :</strong><br>"
+                        f"{note_html}"
+                        "</div>"
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+    if not df_tasks.empty and "duration_workdays" in df_tasks.columns:
+        with st.expander("📋 Durées des activités (jours travaillés)"):
+            duration_table = df_tasks[["id", "title", "start", "end", "duration_workdays"]].copy()
+            duration_table = duration_table.rename(
+                columns={"id": "ID", "title": "Titre", "start": "Début", "end": "Fin", "duration_workdays": "Durée (jours travaillés)"}
+            )
+            st.dataframe(duration_table, hide_index=True, use_container_width=True)
+
+    # ============================== Download PNG / SVG / PDF ==============================
+
+    st.markdown("### Exports du graphique")
+    png_dpi = st.selectbox("Résolution PNG (DPI)", [150, 200, 300], index=1, key="export_png_dpi")
+
+    png_buf = io.BytesIO()
+    fig.savefig(png_buf, format="png", dpi=png_dpi, bbox_inches="tight")
+    svg_buf = io.BytesIO()
+    fig.savefig(svg_buf, format="svg", bbox_inches="tight")
+    pdf_buf = io.BytesIO()
+    fig.savefig(pdf_buf, format="pdf", bbox_inches="tight")
+finally:
+    plt.close(fig)
+
 timestamp_label = datetime.now().strftime("%Y%m%d-%H%M%S")
-png_filename = f"planning_{timestamp_label}.png"
-st.download_button(
-    label="⬇️ Télécharger le PNG",
-    data=buf.getvalue(),
-    file_name=png_filename,
-    mime="image/png",
-)
+exp_c1, exp_c2, exp_c3 = st.columns(3)
+with exp_c1:
+    st.download_button(
+        label=f"⬇️ Télécharger PNG ({png_dpi} dpi)",
+        data=png_buf.getvalue(),
+        file_name=f"planning_{timestamp_label}.png",
+        mime="image/png",
+        use_container_width=True,
+    )
+with exp_c2:
+    st.download_button(
+        label="⬇️ Télécharger SVG (vectoriel)",
+        data=svg_buf.getvalue(),
+        file_name=f"planning_{timestamp_label}.svg",
+        mime="image/svg+xml",
+        use_container_width=True,
+    )
+with exp_c3:
+    st.download_button(
+        label="⬇️ Télécharger PDF (vectoriel)",
+        data=pdf_buf.getvalue(),
+        file_name=f"planning_{timestamp_label}.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+    )
 
 
 # ============================== Help / Schemas ==============================
